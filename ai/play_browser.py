@@ -1,0 +1,79 @@
+import os
+import time
+import numpy as np
+from playwright.sync_api import sync_playwright
+from stable_baselines3 import PPO
+
+
+def load_model(path: str):
+    if not os.path.exists(path):
+        return None, 0.0
+    mtime = os.path.getmtime(path)
+    return PPO.load(path, device="cpu"), mtime
+
+
+def main():
+    target_url = os.environ.get("TARGET_URL", "http://flappy-bird.flappy-bird.svc.cluster.local/")
+    username = os.environ.get("BOT_USERNAME", "ai_ppo_bot")
+    model_path = os.environ.get("MODEL_PATH", "/models/flappy_ppo_latest.zip")
+
+    model, model_mtime = load_model(model_path)
+    print(f"Starting Playwright AI player -> {target_url} as {username} (model loaded={model is not None})")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 900, "height": 700})
+        page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+
+        # Log in with username-only form
+        page.fill("#username-input", username)
+        page.click("#login-box button[type='submit']")
+
+        # Wait for WASM to start publishing window.flappyState
+        page.wait_for_function("() => window.flappyState !== undefined", timeout=60000)
+        print("WASM game loaded! AI taking control of Spacebar...")
+
+        last_check = time.time()
+        last_score = -1
+        while True:
+            # Hot-reload model every 30s if Argo Workflows produced a new checkpoint
+            if time.time() - last_check > 30:
+                last_check = time.time()
+                if os.path.exists(model_path) and os.path.getmtime(model_path) > model_mtime:
+                    try:
+                        model, model_mtime = load_model(model_path)
+                        print("Reloaded updated PPO model!")
+                    except Exception as e:
+                        print(f"Model reload error: {e}")
+
+            st = page.evaluate("() => window.flappyState")
+            state_code = st["state"]
+            score = st["score"]
+            if score != last_score:
+                last_score = score
+                if score > 0 and score % 5 == 0:
+                    print(f"[{username}] live score={score}")
+
+            if state_code == 0:  # stateTitle -> start game
+                page.keyboard.press("Space")
+                time.sleep(0.25)
+            elif state_code == 2:  # stateGameOver -> restart after cooldown
+                time.sleep(0.6)
+                page.keyboard.press("Space")
+                time.sleep(0.25)
+            else:  # statePlaying
+                if model is not None:
+                    obs = np.array(st["obs"], dtype=np.float32)
+                    action, _ = model.predict(obs, deterministic=True)
+                    if int(action) == 1:
+                        page.keyboard.press("Space")
+                else:
+                    # Simple fallback before first model finishes training
+                    obs = st["obs"]
+                    if obs[3] < -0.02:
+                        page.keyboard.press("Space")
+                time.sleep(0.03)
+
+
+if __name__ == "__main__":
+    main()

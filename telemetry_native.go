@@ -5,3 +5,5 @@ package main
 func reportGameStart() {}
 
 func reportGameOver(score int) {}
+
+func publishState(g *Game) {}

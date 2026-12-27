@@ -1,3 +1,5 @@
+//go:build !gym
+
 package main
 
 import (

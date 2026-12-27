@@ -48,3 +48,12 @@ func reportGameOver(score int) {
 		"score":    score,
 	})
 }
+
+func publishState(g *Game) {
+	obs := g.Observation()
+	js.Global().Set("flappyState", map[string]any{
+		"obs":   []any{obs[0], obs[1], obs[2], obs[3]},
+		"state": int(g.state),
+		"score": g.score,
+	})
+}

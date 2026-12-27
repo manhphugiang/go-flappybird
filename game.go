@@ -152,6 +152,7 @@ func flapTriggered() bool {
 // Update advances the game state by one tick (1/60s).
 func (g *Game) Update() error {
 	g.Step(flapTriggered())
+	publishState(g)
 	return nil
 }
 
@@ -290,4 +291,24 @@ func circleIntersectsRect(cx, cy, r, rx, ry, rw, rh float64) bool {
 // Layout returns the logical screen dimensions.
 func (g *Game) Layout(outsideWidth, outsideHeight int) (int, int) {
 	return screenWidth, screenHeight
+}
+
+// Observation returns normalized [birdY, birdVel, dx, dy] for RL agents.
+func (g *Game) Observation() [4]float64 {
+	playableH := float64(screenHeight - groundHeight)
+	dx := 1.0
+	dy := 0.0
+	for _, p := range g.pipes {
+		if p.x+pipeWidth >= birdX-birdRadius {
+			dx = (p.x + pipeWidth - birdX) / float64(screenWidth)
+			dy = (p.gapY - g.birdY) / playableH
+			break
+		}
+	}
+	return [4]float64{
+		g.birdY / playableH,
+		g.birdVel / maxFallSpeed,
+		dx,
+		dy,
+	}
 }
