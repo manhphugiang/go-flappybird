@@ -1,18 +1,37 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"mime"
 	"net/http"
 	"os"
+	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 type gameEvent struct {
-	Type  string `json:"type"`
-	Score int64  `json:"score"`
+	Type      string `json:"type"`
+	Username  string `json:"username"`
+	Score     int64  `json:"score"`
+	Timestamp string `json:"ts,omitempty"`
+}
+
+type leaderEntry struct {
+	Username string `json:"username"`
+	Score    int64  `json:"score"`
+}
+
+type statePayload struct {
+	Leaderboard []leaderEntry `json:"leaderboard"`
+	History     []gameEvent   `json:"history"`
+	TotalUsers  int64         `json:"totalUsers"`
 }
 
 var (
@@ -23,6 +42,165 @@ var (
 	gamesOver  atomic.Int64
 	highScore  atomic.Int64
 )
+
+type store struct {
+	rdb *redis.Client
+
+	// In-memory fallback if REDIS_ADDR is not configured
+	mu          sync.RWMutex
+	users       map[string]struct{}
+	leaderboard map[string]int64
+	history     []gameEvent
+	subs        map[chan []byte]struct{}
+}
+
+func newStore() *store {
+	s := &store{
+		users:       make(map[string]struct{}),
+		leaderboard: make(map[string]int64),
+		subs:        make(map[chan []byte]struct{}),
+	}
+	if addr := strings.TrimSpace(os.Getenv("REDIS_ADDR")); addr != "" {
+		rdb := redis.NewClient(&redis.Options{Addr: addr})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := rdb.Ping(ctx).Err(); err != nil {
+			log.Printf("Redis ping %s failed (%v); using in-memory store", addr, err)
+		} else {
+			log.Printf("Connected to Redis at %s", addr)
+			s.rdb = rdb
+		}
+	}
+	return s
+}
+
+func sanitizeUser(u string) string {
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return "guest"
+	}
+	if len(u) > 24 {
+		u = u[:24]
+	}
+	return u
+}
+
+func (s *store) login(ctx context.Context, username string) error {
+	u := sanitizeUser(username)
+	if s.rdb != nil {
+		pipe := s.rdb.Pipeline()
+		pipe.SAdd(ctx, "flappy:users", u)
+		pipe.HSet(ctx, "flappy:user:"+u, "last_seen", time.Now().UTC().Format(time.RFC3339))
+		_, err := pipe.Exec(ctx)
+		return err
+	}
+	s.mu.Lock()
+	s.users[u] = struct{}{}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *store) recordGameOver(ctx context.Context, username string, score int64) {
+	u := sanitizeUser(username)
+	ev := gameEvent{
+		Type:      "gameover",
+		Username:  u,
+		Score:     score,
+		Timestamp: time.Now().UTC().Format("15:04:05"),
+	}
+	payload, _ := json.Marshal(ev)
+
+	if s.rdb != nil {
+		pipe := s.rdb.Pipeline()
+		pipe.SAdd(ctx, "flappy:users", u)
+		pipe.ZAddArgs(ctx, "flappy:leaderboard", redis.ZAddArgs{
+			GT:      true,
+			Members: []redis.Z{{Score: float64(score), Member: u}},
+		})
+		pipe.LPush(ctx, "flappy:history", string(payload))
+		pipe.LTrim(ctx, "flappy:history", 0, 29)
+		pipe.Publish(ctx, "flappy:events", string(payload))
+		_, _ = pipe.Exec(ctx)
+		return
+	}
+
+	s.mu.Lock()
+	s.users[u] = struct{}{}
+	if score > s.leaderboard[u] {
+		s.leaderboard[u] = score
+	}
+	s.history = append([]gameEvent{ev}, s.history...)
+	if len(s.history) > 30 {
+		s.history = s.history[:30]
+	}
+	for ch := range s.subs {
+		select {
+		case ch <- payload:
+		default:
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *store) getState(ctx context.Context) statePayload {
+	out := statePayload{
+		Leaderboard: []leaderEntry{},
+		History:     []gameEvent{},
+	}
+	if s.rdb != nil {
+		zs, err := s.rdb.ZRevRangeWithScores(ctx, "flappy:leaderboard", 0, 9).Result()
+		if err == nil {
+			for _, z := range zs {
+				out.Leaderboard = append(out.Leaderboard, leaderEntry{
+					Username: fmt.Sprint(z.Member),
+					Score:    int64(z.Score),
+				})
+			}
+		}
+		rawHist, err := s.rdb.LRange(ctx, "flappy:history", 0, 14).Result()
+		if err == nil {
+			for _, item := range rawHist {
+				var ev gameEvent
+				if json.Unmarshal([]byte(item), &ev) == nil {
+					out.History = append(out.History, ev)
+				}
+			}
+		}
+		out.TotalUsers, _ = s.rdb.SCard(ctx, "flappy:users").Result()
+		return out
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for u, sc := range s.leaderboard {
+		out.Leaderboard = append(out.Leaderboard, leaderEntry{Username: u, Score: sc})
+	}
+	// Simple sort descending
+	for i := 0; i < len(out.Leaderboard); i++ {
+		for j := i + 1; j < len(out.Leaderboard); j++ {
+			if out.Leaderboard[j].Score > out.Leaderboard[i].Score {
+				out.Leaderboard[i], out.Leaderboard[j] = out.Leaderboard[j], out.Leaderboard[i]
+			}
+		}
+	}
+	if len(out.Leaderboard) > 10 {
+		out.Leaderboard = out.Leaderboard[:10]
+	}
+	limit := min(15, len(s.history))
+	out.History = append(out.History, s.history[:limit]...)
+	out.TotalUsers = int64(len(s.users))
+	return out
+}
+
+func (s *store) userCount(ctx context.Context) int64 {
+	if s.rdb != nil {
+		n, _ := s.rdb.SCard(ctx, "flappy:users").Result()
+		return n
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return int64(len(s.users))
+}
 
 func main() {
 	_ = mime.AddExtensionType(".wasm", "application/wasm")
@@ -36,12 +214,98 @@ func main() {
 		port = "8080"
 	}
 
+	st := newStore()
 	fs := http.FileServer(http.Dir(staticDir))
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
+	})
+
+	mux.HandleFunc("/api/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Username string `json:"username"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512)).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		u := sanitizeUser(req.Username)
+		_ = st.login(r.Context(), u)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"username": u})
+	})
+
+	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(st.getState(r.Context()))
+	})
+
+	mux.HandleFunc("/api/stream", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+
+		// Send initial snapshot
+		initBytes, _ := json.Marshal(st.getState(r.Context()))
+		fmt.Fprintf(w, "event: state\ndata: %s\n\n", initBytes)
+		flusher.Flush()
+
+		if st.rdb != nil {
+			pubsub := st.rdb.Subscribe(r.Context(), "flappy:events")
+			defer pubsub.Close()
+			ch := pubsub.Channel()
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case msg, ok := <-ch:
+					if !ok {
+						return
+					}
+					stateBytes, _ := json.Marshal(st.getState(r.Context()))
+					fmt.Fprintf(w, "event: update\ndata: %s\n\n", msg.Payload)
+					fmt.Fprintf(w, "event: state\ndata: %s\n\n", stateBytes)
+					flusher.Flush()
+				case <-ticker.C:
+					fmt.Fprintf(w, ": keepalive\n\n")
+					flusher.Flush()
+				}
+			}
+		}
+
+		ch := make(chan []byte, 16)
+		st.mu.Lock()
+		st.subs[ch] = struct{}{}
+		st.mu.Unlock()
+		defer func() {
+			st.mu.Lock()
+			delete(st.subs, ch)
+			st.mu.Unlock()
+		}()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case msg := <-ch:
+				stateBytes, _ := json.Marshal(st.getState(r.Context()))
+				fmt.Fprintf(w, "event: update\ndata: %s\n\n", msg)
+				fmt.Fprintf(w, "event: state\ndata: %s\n\n", stateBytes)
+				flusher.Flush()
+			}
+		}
 	})
 
 	mux.HandleFunc("/api/event", func(w http.ResponseWriter, r *http.Request) {
@@ -65,6 +329,7 @@ func main() {
 					break
 				}
 			}
+			st.recordGameOver(r.Context(), ev.Username, ev.Score)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -85,6 +350,9 @@ func main() {
 		fmt.Fprintf(w, "# HELP flappy_high_score Highest score recorded on this pod.\n")
 		fmt.Fprintf(w, "# TYPE flappy_high_score gauge\n")
 		fmt.Fprintf(w, "flappy_high_score %d\n", highScore.Load())
+		fmt.Fprintf(w, "# HELP flappy_registered_users Total unique players in Redis.\n")
+		fmt.Fprintf(w, "# TYPE flappy_registered_users gauge\n")
+		fmt.Fprintf(w, "flappy_registered_users %d\n", st.userCount(r.Context()))
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

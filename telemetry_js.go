@@ -3,26 +3,48 @@
 package main
 
 import (
-	"fmt"
+	"encoding/json"
 	"net/http"
 	"strings"
+	"syscall/js"
 )
 
-func reportGameStart() {
+func currentUsername() string {
+	ls := js.Global().Get("localStorage")
+	if ls.IsUndefined() || ls.IsNull() {
+		return "guest"
+	}
+	v := ls.Call("getItem", "flappy_user")
+	if v.IsUndefined() || v.IsNull() || strings.TrimSpace(v.String()) == "" {
+		return "guest"
+	}
+	return strings.TrimSpace(v.String())
+}
+
+func sendTelemetry(payload map[string]any) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
 	go func() {
-		resp, err := http.Post("/api/event", "application/json", strings.NewReader(`{"type":"start"}`))
+		resp, err := http.Post("/api/event", "application/json", strings.NewReader(string(b)))
 		if err == nil {
 			resp.Body.Close()
 		}
 	}()
 }
 
+func reportGameStart() {
+	sendTelemetry(map[string]any{
+		"type":     "start",
+		"username": currentUsername(),
+	})
+}
+
 func reportGameOver(score int) {
-	go func() {
-		body := fmt.Sprintf(`{"type":"gameover","score":%d}`, score)
-		resp, err := http.Post("/api/event", "application/json", strings.NewReader(body))
-		if err == nil {
-			resp.Body.Close()
-		}
-	}()
+	sendTelemetry(map[string]any{
+		"type":     "gameover",
+		"username": currentUsername(),
+		"score":    score,
+	})
 }

@@ -3,43 +3,256 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Flappy Bird - Ebitengine</title>
+  <title>Flappy Bird - Live Cluster Edition</title>
   <style>
+    * { box-sizing: border-box; }
     html, body {
       margin: 0;
       padding: 0;
       width: 100%;
       height: 100%;
-      background: #1a1a2e;
-      color: #ffffff;
+      background: #121420;
+      color: #f1f5f9;
       font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+    }
+    /* Position Ebitengine's auto-created canvas on the left */
+    canvas {
+      position: fixed !important;
+      left: 0;
+      top: 0;
+      width: calc(100vw - 340px) !important;
+      height: 100vh !important;
+      object-fit: contain;
+    }
+    #sidebar {
+      position: fixed;
+      right: 0;
+      top: 0;
+      width: 340px;
+      height: 100vh;
+      background: #1b1f30;
+      border-left: 1px solid #2d334d;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+      z-index: 10;
+    }
+    .card {
+      background: #23283d;
+      border: 1px solid #323956;
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.9rem;
+      padding: 4px 0;
+    }
+    h2 {
+      margin: 0 0 8px 0;
+      font-size: 0.85rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #94a3b8;
+    }
+    .badge {
+      background: #10b981;
+      color: #052e16;
+      font-weight: 700;
+      font-size: 0.72rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+    button {
+      background: #3b82f6;
+      color: white;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #334155;
+      font-size: 0.8rem;
+      padding: 4px 8px;
+    }
+    #login-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(12, 14, 24, 0.92);
       display: flex;
       align-items: center;
       justify-content: center;
-      overflow: hidden;
+      z-index: 50;
     }
+    #login-box {
+      background: #1b1f30;
+      border: 1px solid #334155;
+      border-radius: 14px;
+      padding: 28px;
+      width: 340px;
+      text-align: center;
+    }
+    #login-box h1 { margin: 0 0 8px 0; font-size: 1.5rem; }
+    #login-box p { margin: 0 0 18px 0; color: #94a3b8; font-size: 0.9rem; }
+    #login-box input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: #fff;
+      font-size: 1rem;
+      margin-bottom: 12px;
+    }
+    #login-box button { width: 100%; padding: 10px; font-size: 1rem; }
     #loading {
+      position: fixed;
+      left: calc((100vw - 340px) / 2);
+      top: 50%;
+      transform: translate(-50%, -50%);
       font-size: 1.1rem;
-      letter-spacing: 0.03em;
+      color: #94a3b8;
+      z-index: 5;
     }
+    .score { font-weight: 700; color: #fbbf24; }
+    .dim { color: #94a3b8; font-size: 0.8rem; }
   </style>
 </head>
 <body>
-  <div id="loading">Loading Flappy Bird...</div>
+  <div id="loading">Loading Flappy Bird WASM...</div>
+
+  <div id="login-overlay">
+    <form id="login-box">
+      <h1>Flappy Bird Live</h1>
+      <p>Enter a username to play &amp; track your score in Redis</p>
+      <input id="username-input" type="text" maxlength="24" placeholder="e.g. manh" required autofocus />
+      <button type="submit">Play Now</button>
+    </form>
+  </div>
+
+  <aside id="sidebar">
+    <div class="card">
+      <div class="row">
+        <div>
+          <div class="dim">Logged in as</div>
+          <strong id="player-name">-</strong>
+        </div>
+        <button id="switch-user" class="secondary">Switch</button>
+      </div>
+      <div class="row" style="margin-top:6px;">
+        <span class="dim">Realtime DB</span>
+        <span class="badge" id="stream-status">CONNECTING</span>
+      </div>
+      <div class="row">
+        <span class="dim">Total Players</span>
+        <strong id="total-users">0</strong>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Top Leaderboard</h2>
+      <div id="leaderboard-list"><div class="dim">No scores yet</div></div>
+    </div>
+
+    <div class="card" style="flex:1;">
+      <h2>Live Match History</h2>
+      <div id="history-list"><div class="dim">Waiting for games...</div></div>
+    </div>
+  </aside>
+
   <script src="wasm_exec.js"></script>
   <script>
-    const go = new Go();
-    WebAssembly.instantiateStreaming(fetch("flappy.wasm"), go.importObject)
-      .then((result) => {
-        const loading = document.getElementById("loading");
-        if (loading) loading.remove();
-        go.run(result.instance);
-      })
-      .catch((err) => {
-        const loading = document.getElementById("loading");
-        if (loading) loading.textContent = "Failed to load game: " + err;
-        console.error("Failed to load WASM:", err);
-      });
+    const overlay = document.getElementById("login-overlay");
+    const form = document.getElementById("login-box");
+    const input = document.getElementById("username-input");
+    const playerNameEl = document.getElementById("player-name");
+    const switchBtn = document.getElementById("switch-user");
+    const statusEl = document.getElementById("stream-status");
+    const totalUsersEl = document.getElementById("total-users");
+    const lbEl = document.getElementById("leaderboard-list");
+    const histEl = document.getElementById("history-list");
+
+    let wasmStarted = false;
+
+    function startWasm() {
+      if (wasmStarted) return;
+      wasmStarted = true;
+      const go = new Go();
+      WebAssembly.instantiateStreaming(fetch("flappy.wasm"), go.importObject)
+        .then((result) => {
+          const loading = document.getElementById("loading");
+          if (loading) loading.remove();
+          go.run(result.instance);
+        })
+        .catch((err) => {
+          const loading = document.getElementById("loading");
+          if (loading) loading.textContent = "Failed to load game: " + err;
+        });
+    }
+
+    async function doLogin(username) {
+      const clean = username.trim();
+      if (!clean) return;
+      localStorage.setItem("flappy_user", clean);
+      playerNameEl.textContent = clean;
+      overlay.style.display = "none";
+      await fetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: clean }),
+      }).catch(() => {});
+      startWasm();
+    }
+
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      doLogin(input.value);
+    });
+
+    switchBtn.addEventListener("click", () => {
+      input.value = localStorage.getItem("flappy_user") || "";
+      overlay.style.display = "flex";
+      input.focus();
+    });
+
+    const saved = localStorage.getItem("flappy_user");
+    if (saved) {
+      doLogin(saved);
+    }
+
+    function renderState(data) {
+      totalUsersEl.textContent = data.totalUsers || 0;
+      if (data.leaderboard && data.leaderboard.length) {
+        lbEl.innerHTML = data.leaderboard.map((e, i) =>
+          `<div class="row"><span>#${i + 1} ${escapeHtml(e.username)}</span><span class="score">${e.score}</span></div>`
+        ).join("");
+      }
+      if (data.history && data.history.length) {
+        histEl.innerHTML = data.history.map((h) =>
+          `<div class="row"><span>${escapeHtml(h.username)} <span class="dim">${h.ts || ""}</span></span><span class="score">${h.score}</span></div>`
+        ).join("");
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    const es = new EventSource("/api/stream");
+    es.onopen = () => { statusEl.textContent = "LIVE"; };
+    es.onerror = () => { statusEl.textContent = "RECONNECTING"; };
+    es.addEventListener("state", (e) => {
+      try { renderState(JSON.parse(e.data)); } catch {}
+    });
   </script>
 </body>
 </html>
