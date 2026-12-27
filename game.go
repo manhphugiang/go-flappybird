@@ -120,6 +120,7 @@ func (g *Game) startPlay() {
 	if g.sound != nil {
 		g.sound.PlayFlap()
 	}
+	reportGameStart()
 }
 
 func (g *Game) spawnPipe(x float64) {
@@ -237,6 +238,7 @@ func (g *Game) Step(flap bool) {
 			if g.sound != nil {
 				g.sound.PlayHit()
 			}
+			reportGameOver(g.score)
 		}
 
 	case stateGameOver:
