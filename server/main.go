@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"mime"
 	"net/http"
@@ -52,6 +53,7 @@ type store struct {
 	leaderboard map[string]int64
 	history     []gameEvent
 	subs        map[chan []byte]struct{}
+	aiFrame     []byte
 }
 
 func newStore() *store {
@@ -202,6 +204,29 @@ func (s *store) userCount(ctx context.Context) int64 {
 	return int64(len(s.users))
 }
 
+func (s *store) setAIFrame(ctx context.Context, frame []byte) {
+	if s.rdb != nil {
+		_ = s.rdb.Set(ctx, "flappy:ai_frame", frame, 15*time.Second).Err()
+		return
+	}
+	s.mu.Lock()
+	s.aiFrame = append([]byte(nil), frame...)
+	s.mu.Unlock()
+}
+
+func (s *store) getAIFrame(ctx context.Context) []byte {
+	if s.rdb != nil {
+		b, err := s.rdb.Get(ctx, "flappy:ai_frame").Bytes()
+		if err == nil {
+			return b
+		}
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.aiFrame
+}
+
 func main() {
 	_ = mime.AddExtensionType(".wasm", "application/wasm")
 
@@ -332,6 +357,46 @@ func main() {
 			st.recordGameOver(r.Context(), ev.Username, ev.Score)
 		}
 		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("/api/ai-frame", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 512*1024))
+		if err != nil || len(body) == 0 {
+			http.Error(w, "bad frame", http.StatusBadRequest)
+			return
+		}
+		st.setAIFrame(r.Context(), body)
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("/api/ai-stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+		w.Header().Set("Cache-Control", "no-cache")
+		flusher, _ := w.(http.Flusher)
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				frame := st.getAIFrame(r.Context())
+				if len(frame) == 0 {
+					continue
+				}
+				fmt.Fprintf(w, "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(frame))
+				_, _ = w.Write(frame)
+				_, _ = w.Write([]byte("\r\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}
 	})
 
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {

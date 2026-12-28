@@ -1,5 +1,6 @@
 import os
 import time
+import urllib.request
 import numpy as np
 from playwright.sync_api import sync_playwright
 from stable_baselines3 import PPO
@@ -12,8 +13,23 @@ def load_model(path: str):
     return PPO.load(path, device="cpu"), mtime
 
 
+def post_frame(frame_url: str, jpeg_bytes: bytes):
+    try:
+        req = urllib.request.Request(
+            frame_url,
+            data=jpeg_bytes,
+            headers={"Content-Type": "image/jpeg"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=1.0):
+            pass
+    except Exception:
+        pass
+
+
 def main():
     target_url = os.environ.get("TARGET_URL", "http://flappy-bird.flappy-bird.svc.cluster.local/")
+    frame_url = target_url.rstrip("/") + "/api/ai-frame"
     username = os.environ.get("BOT_USERNAME", "ai_ppo_bot")
     model_path = os.environ.get("MODEL_PATH", "/models/flappy_ppo_latest.zip")
 
@@ -31,20 +47,32 @@ def main():
 
         # Wait for WASM to start publishing window.flappyState
         page.wait_for_function("() => window.flappyState !== undefined", timeout=60000)
-        print("WASM game loaded! AI taking control of Spacebar...")
+        canvas = page.locator("canvas")
+        print("WASM game loaded! AI taking control of Spacebar + streaming canvas...")
 
         last_check = time.time()
+        last_frame = 0.0
         last_score = -1
         while True:
+            now = time.time()
             # Hot-reload model every 30s if Argo Workflows produced a new checkpoint
-            if time.time() - last_check > 30:
-                last_check = time.time()
+            if now - last_check > 30:
+                last_check = now
                 if os.path.exists(model_path) and os.path.getmtime(model_path) > model_mtime:
                     try:
                         model, model_mtime = load_model(model_path)
                         print("Reloaded updated PPO model!")
                     except Exception as e:
                         print(f"Model reload error: {e}")
+
+            # Stream canvas frame at ~10 FPS for live spectating
+            if now - last_frame >= 0.1:
+                last_frame = now
+                try:
+                    jpeg = canvas.screenshot(type="jpeg", quality=60, timeout=1000)
+                    post_frame(frame_url, jpeg)
+                except Exception:
+                    pass
 
             st = page.evaluate("() => window.flappyState")
             state_code = st["state"]
@@ -68,7 +96,6 @@ def main():
                     if int(action) == 1:
                         page.keyboard.press("Space")
                 else:
-                    # Simple fallback before first model finishes training
                     obs = st["obs"]
                     if obs[3] < -0.02:
                         page.keyboard.press("Space")
