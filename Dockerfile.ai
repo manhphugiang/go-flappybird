@@ -1,17 +1,18 @@
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS go-builder
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -tags gym -o /out/flappy-gym .
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -tags gym -o /out/flappy-gym .
 
 FROM mcr.microsoft.com/playwright/python:v1.50.0-noble
 WORKDIR /app
 COPY --from=go-builder /out/flappy-gym /app/flappy-gym
 RUN pip install --no-cache-dir \
     --extra-index-url https://download.pytorch.org/whl/cpu \
+    playwright==1.50.0 \
     gymnasium==1.0.0 \
     numpy==1.26.4 \
     stable-baselines3==2.4.1 \
