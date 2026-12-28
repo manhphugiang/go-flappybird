@@ -6,11 +6,19 @@ from playwright.sync_api import sync_playwright
 from stable_baselines3 import PPO
 
 
+def resolve_model_path(preferred: str) -> str:
+    if os.path.exists(preferred):
+        return preferred
+    fallback = os.path.join(os.path.dirname(preferred), "flappy_ppo_latest.zip")
+    return fallback if os.path.exists(fallback) else preferred
+
+
 def load_model(path: str):
-    if not os.path.exists(path):
+    resolved = resolve_model_path(path)
+    if not os.path.exists(resolved):
         return None, 0.0
-    mtime = os.path.getmtime(path)
-    return PPO.load(path, device="cpu"), mtime
+    mtime = os.path.getmtime(resolved)
+    return PPO.load(resolved, device="cpu"), mtime
 
 
 def post_frame(frame_url: str, jpeg_bytes: bytes):
@@ -31,7 +39,7 @@ def main():
     target_url = os.environ.get("TARGET_URL", "http://flappy-bird.flappy-bird.svc.cluster.local/")
     frame_url = target_url.rstrip("/") + "/api/ai-frame"
     username = os.environ.get("BOT_USERNAME", "ai_ppo_bot")
-    model_path = os.environ.get("MODEL_PATH", "/models/flappy_ppo_latest.zip")
+    model_path = os.environ.get("MODEL_PATH", "/models/ppo_flappy.zip")
 
     model, model_mtime = load_model(model_path)
     print(f"Starting Playwright AI player -> {target_url} as {username} (model loaded={model is not None})")
@@ -58,7 +66,8 @@ def main():
             # Hot-reload model every 30s if Argo Workflows produced a new checkpoint
             if now - last_check > 30:
                 last_check = now
-                if os.path.exists(model_path) and os.path.getmtime(model_path) > model_mtime:
+                resolved_path = resolve_model_path(model_path)
+                if os.path.exists(resolved_path) and os.path.getmtime(resolved_path) > model_mtime:
                     try:
                         model, model_mtime = load_model(model_path)
                         print("Reloaded updated PPO model!")

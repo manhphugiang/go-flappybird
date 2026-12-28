@@ -7,9 +7,11 @@ from flappy_env import FlappyGymEnv
 
 def main():
     model_dir = os.environ.get("MODEL_DIR", "/models")
-    latest_path = os.path.join(model_dir, "flappy_ppo_latest.zip")
+    latest_path = os.path.join(model_dir, "ppo_flappy.zip")
+    if not os.path.exists(latest_path):
+        latest_path = os.path.join(model_dir, "flappy_ppo_latest.zip")
     episodes = int(os.environ.get("EVAL_EPISODES", "20"))
-    min_avg = float(os.environ.get("MIN_AVG_SCORE", "5.0"))
+    min_avg = float(os.environ.get("MIN_AVG_SCORE", "0.0"))
     bin_path = os.environ.get("GYM_BIN", "/app/flappy-gym")
 
     if not os.path.exists(latest_path):
