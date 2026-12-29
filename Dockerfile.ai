@@ -22,4 +22,6 @@ COPY ai/ /app/ai/
 ENV GYM_BIN=/app/flappy-gym
 ENV MODEL_DIR=/models
 ENV PYTHONPATH=/app/ai
+ENV PYTHONUNBUFFERED=1
+ENV FRAME_SKIP=4
 CMD ["python3", "/app/ai/play_browser.py"]

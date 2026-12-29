@@ -4,8 +4,8 @@ import tempfile
 import redis
 
 DEFAULT_REDIS_URL = "redis://flappy-bird-redis.flappy-bird.svc.cluster.local:6379/0"
-LATEST_MODEL_KEY = "flappy:ppo:latest:model"
-LATEST_META_KEY = "flappy:ppo:latest:meta"
+LATEST_MODEL_KEY = "flappy:dqn:latest:model"
+LATEST_META_KEY = "flappy:dqn:latest:meta"
 
 
 def get_redis_url(cli_url: str | None = None) -> str:
@@ -35,27 +35,40 @@ def atomic_write_bytes(dest_path: str, data: bytes) -> None:
         raise
 
 
+def get_latest_meta(client: redis.Redis) -> dict | None:
+    """Fetch metadata for the currently promoted champion model."""
+    raw_meta = client.get(LATEST_META_KEY)
+    if not raw_meta:
+        return None
+    meta_str = raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
+    return json.loads(meta_str)
+
+
 def pull_latest_model(client: redis.Redis, dest_path: str) -> tuple[bool, dict | None]:
-    """Download the latest promoted model from Redis to dest_path."""
+    """Download the latest promoted champion model from Redis to dest_path."""
     model_bytes = client.get(LATEST_MODEL_KEY)
     if not model_bytes:
         return False, None
     atomic_write_bytes(dest_path, model_bytes)
-    raw_meta = client.get(LATEST_META_KEY)
-    if raw_meta:
-        meta_str = raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
-        meta = json.loads(meta_str)
-    else:
-        meta = None
-    return True, meta
+    return True, get_latest_meta(client)
+
+
+def sync_latest_model_to_paths(client: redis.Redis, dest_paths: list[str]) -> bool:
+    """Ensure local PVC paths contain the current Redis champion bytes."""
+    model_bytes = client.get(LATEST_MODEL_KEY)
+    if not model_bytes:
+        return False
+    for path in dest_paths:
+        atomic_write_bytes(path, model_bytes)
+    return True
 
 
 def _run_workers_key(run_id: str) -> str:
-    return f"flappy:ppo:run:{run_id}:workers"
+    return f"flappy:dqn:run:{run_id}:workers"
 
 
 def _worker_model_key(run_id: str, worker_id: str) -> str:
-    return f"flappy:ppo:run:{run_id}:worker:{worker_id}:model"
+    return f"flappy:dqn:run:{run_id}:worker:{worker_id}:model"
 
 
 def push_worker_candidate(

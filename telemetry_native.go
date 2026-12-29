@@ -7,3 +7,5 @@ func reportGameStart() {}
 func reportGameOver(score int) {}
 
 func publishState(g *Game) {}
+
+func consumeBotFlap() bool { return false }

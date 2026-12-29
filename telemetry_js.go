@@ -55,5 +55,16 @@ func publishState(g *Game) {
 		"obs":   []any{obs[0], obs[1], obs[2], obs[3]},
 		"state": int(g.state),
 		"score": g.score,
+		"tick":  g.tick,
 	})
+}
+
+func consumeBotFlap() bool {
+	global := js.Global()
+	v := global.Get("flappyBotFlap")
+	if v.Type() == js.TypeBoolean && v.Bool() {
+		global.Set("flappyBotFlap", false)
+		return true
+	}
+	return false
 }
