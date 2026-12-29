@@ -74,16 +74,16 @@ def train_worker(args) -> None:
         env = FlappyGymEnv(bin_path=args.bin_path)
         env.reset(seed=seed)
 
-        if pulled:
+        if pulled and prev_meta.get("max_score", 0) > 0:
             print(f"[worker={worker_id}] Pulled base model from Redis (meta={prev_meta})")
-            model = PPO.load(base_path, env=env, device="cpu")
+            model = PPO.load(base_path, env=env, device="cpu", ent_coef=0.02)
         else:
             local_path = _find_local_model(args.model_dir)
-            if local_path:
+            if local_path and not pulled:
                 print(f"[worker={worker_id}] Redis empty; resuming from local {local_path}")
-                model = PPO.load(local_path, env=env, device="cpu")
+                model = PPO.load(local_path, env=env, device="cpu", ent_coef=0.02)
             else:
-                print(f"[worker={worker_id}] Starting fresh PPO model (seed={seed})")
+                print(f"[worker={worker_id}] Starting fresh PPO model (seed={seed}, prev_meta={prev_meta})")
                 model = PPO(
                     "MlpPolicy",
                     env,
@@ -92,6 +92,7 @@ def train_worker(args) -> None:
                     n_steps=2048,
                     batch_size=64,
                     gamma=0.99,
+                    ent_coef=0.02,
                     seed=seed,
                     device="cpu",
                 )
@@ -132,7 +133,7 @@ def train_standalone(args) -> None:
     env = FlappyGymEnv(bin_path=args.bin_path)
     if existing:
         print(f"Resuming training from {existing} for {args.timesteps} steps...")
-        model = PPO.load(existing, env=env, device="cpu")
+        model = PPO.load(existing, env=env, device="cpu", ent_coef=0.02)
     else:
         print(f"Starting fresh PPO model for {args.timesteps} steps...")
         model = PPO(
@@ -143,6 +144,7 @@ def train_standalone(args) -> None:
             n_steps=2048,
             batch_size=64,
             gamma=0.99,
+            ent_coef=0.02,
             device="cpu",
         )
 

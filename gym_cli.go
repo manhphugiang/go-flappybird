@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"math"
 	"math/rand"
 	"os"
 	"time"
@@ -46,16 +47,23 @@ func main() {
 		}
 		prevScore := g.score
 		g.Step(req.Action == 1)
+		obs := g.Observation()
 		done := g.state == stateGameOver
-		reward := 0.05
+		// Shape reward toward staying aligned with the next pipe gap (obs[3] = dy)
+		// and away from ceiling pinning, while giving a strong bonus for passing pipes.
+		gapAlign := 1.0 - math.Min(1.0, math.Abs(obs[3])*3.0)
+		reward := 0.05 + 0.10*gapAlign
+		if g.birdY <= birdRadius+1 {
+			reward -= 0.05
+		}
 		if g.score > prevScore {
-			reward = 1.0
+			reward += 5.0
 		}
 		if done {
-			reward = -1.0
+			reward = -2.0
 		}
 		_ = enc.Encode(gymResp{
-			Obs:    g.Observation(),
+			Obs:    obs,
 			Reward: reward,
 			Done:   done,
 			Score:  g.score,
