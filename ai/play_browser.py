@@ -1,11 +1,7 @@
-import base64
 import os
-import queue
 import sys
 import tempfile
-import threading
 import time
-import urllib.request
 import numpy as np
 from playwright.sync_api import sync_playwright
 from stable_baselines3 import DQN, PPO
@@ -94,30 +90,42 @@ class ModelLoader:
         return False
 
 
-def _start_frame_uploader(frame_url: str) -> queue.Queue:
-    """Uploads MJPEG frames asynchronously so HTTP I/O never stalls game control."""
-    q: queue.Queue = queue.Queue(maxsize=1)
+PRESERVE_WEBGL_INIT_JS = """
+(() => {
+  const origGetContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function(type, attrs) {
+    if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
+      attrs = Object.assign({}, attrs, { preserveDrawingBuffer: true });
+    }
+    return origGetContext.call(this, type, attrs);
+  };
+})();
+"""
 
-    def _worker():
-        while True:
-            jpeg_bytes = q.get()
-            if jpeg_bytes is None:
-                return
-            try:
-                req = urllib.request.Request(
-                    frame_url,
-                    data=jpeg_bytes,
-                    headers={"Content-Type": "image/jpeg"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=1.0):
-                    pass
-            except Exception:
-                pass
-
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    return q
+START_CANVAS_STREAM_JS = """
+(fps) => {
+  if (window.__aiFrameStreamerStarted) return;
+  window.__aiFrameStreamerStarted = true;
+  const intervalMs = Math.max(50, Math.round(1000 / Math.max(1, fps)));
+  let inFlight = false;
+  setInterval(() => {
+    if (inFlight) return;
+    const c = document.querySelector('canvas');
+    if (!c || c.width === 0 || c.height === 0) return;
+    inFlight = true;
+    c.toBlob((blob) => {
+      if (!blob) { inFlight = false; return; }
+      fetch('/api/ai-frame', {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/jpeg' },
+        body: blob,
+      })
+        .catch(() => {})
+        .finally(() => { inFlight = false; });
+    }, 'image/jpeg', 0.6);
+  }, intervalMs);
+}
+"""
 
 
 def main():
@@ -125,19 +133,16 @@ def main():
         sys.stdout.reconfigure(line_buffering=True)
 
     target_url = os.environ.get("TARGET_URL", "http://flappy-bird.flappy-bird.svc.cluster.local/")
-    frame_url = target_url.rstrip("/") + "/api/ai-frame"
     username = os.environ.get("BOT_USERNAME", "ai_ppo_bot")
     model_path = os.environ.get("MODEL_PATH", "/models/flappy_dqn_latest.zip")
     redis_url = get_redis_url()
-    stream_fps = float(os.environ.get("STREAM_FPS", "5.0"))
-    stream_interval = 1.0 / max(1.0, stream_fps)
+    stream_fps = float(os.environ.get("STREAM_FPS", "12.0"))
 
     loader = ModelLoader(model_path, redis_url)
     loader.refresh()
-    frame_queue = _start_frame_uploader(frame_url)
     print(
         f"Starting zero-lag Playwright AI player -> {target_url} as {username} "
-        f"(model_loaded={loader.model is not None}, frame_skip={loader.frame_skip})"
+        f"(model_loaded={loader.model is not None}, frame_skip={loader.frame_skip}, stream_fps={stream_fps})"
     )
 
     with sync_playwright() as p:
@@ -145,8 +150,8 @@ def main():
             headless=True,
             args=["--disable-dev-shm-usage", "--no-sandbox"],
         )
-        page = browser.new_page(viewport={"width": 440, "height": 680})
-        cdp = page.context.new_cdp_session(page)
+        page = browser.new_page(viewport={"width": 900, "height": 700})
+        page.add_init_script(PRESERVE_WEBGL_INIT_JS)
         page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
 
         # Log in with username-only form
@@ -155,10 +160,11 @@ def main():
 
         # Wait for WASM to start publishing window.flappyState
         page.wait_for_function("() => window.flappyState !== undefined", timeout=60000)
-        print("WASM game loaded! Running tick-synchronized control + async CDP MJPEG stream...")
+        # Start in-browser canvas-only MJPEG uploader (zero Playwright screenshot latency)
+        page.evaluate(START_CANVAS_STREAM_JS, stream_fps)
+        print(f"WASM game loaded! Tick-synced control + in-browser {stream_fps:.0f} FPS canvas stream active.")
 
         last_check = time.time()
-        last_frame = 0.0
         last_score = -1
         best_live_score = 0
         last_action_tick = -999
@@ -191,7 +197,6 @@ def main():
                     print(f"[{username}] live score={score}")
                 last_score = score
 
-            acted_now = False
             if state_code == 0:  # stateTitle -> start immediately
                 if now - last_restart_time > 0.3:
                     last_restart_time = now
@@ -211,7 +216,6 @@ def main():
                     else ((now - last_action_time) >= (loader.frame_skip / 60.0))
                 )
                 if ready:
-                    acted_now = True
                     last_action_tick = tick
                     last_action_time = now
                     obs = np.array(st["obs"], dtype=np.float32)
@@ -222,23 +226,6 @@ def main():
                         should_flap = float(obs[3]) < -0.02
                     if should_flap:
                         trigger_flap(has_tick_hook)
-
-            # Capture MJPEG frame right after an action decision (giving ~66ms headroom before next tick)
-            if (acted_now or state_code != 1) and (now - last_frame) >= stream_interval:
-                last_frame = now
-                try:
-                    res = cdp.send("Page.captureScreenshot", {"format": "jpeg", "quality": 50})
-                    jpeg_bytes = base64.b64decode(res["data"])
-                    if frame_queue.full():
-                        try:
-                            frame_queue.get_nowait()
-                        except queue.Empty:
-                            pass
-                    frame_queue.put_nowait(jpeg_bytes)
-                except Exception:
-                    pass
-
-            if state_code == 1:
                 time.sleep(0.01)
 
 

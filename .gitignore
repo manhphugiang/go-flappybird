@@ -1,3 +1,4 @@
 dist/
 flappy-bird
 *.wasm
+__pycache__/
