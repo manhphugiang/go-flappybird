@@ -59,8 +59,21 @@ func publishState(g *Game) {
 	})
 }
 
-func consumeBotFlap() bool {
+func consumeBotFlap(g *Game) bool {
 	global := js.Global()
+	fn := global.Get("flappyBotDecide")
+	if fn.Type() == js.TypeFunction {
+		obs := g.Observation()
+		res := fn.Invoke(
+			[]any{obs[0], obs[1], obs[2], obs[3]},
+			int(g.state),
+			g.score,
+			g.tick,
+		)
+		if res.Type() == js.TypeBoolean && res.Bool() {
+			return true
+		}
+	}
 	v := global.Get("flappyBotFlap")
 	if v.Type() == js.TypeBoolean && v.Bool() {
 		global.Set("flappyBotFlap", false)

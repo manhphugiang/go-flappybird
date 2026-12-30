@@ -2,7 +2,7 @@ import os
 import sys
 import tempfile
 import time
-import numpy as np
+import torch
 from playwright.sync_api import sync_playwright
 from stable_baselines3 import DQN, PPO
 from flappy_env import FRAME_SKIP
@@ -14,6 +14,25 @@ def _load_any_model(path: str):
         return DQN.load(path, device="cpu"), "dqn"
     except Exception:
         return PPO.load(path, device="cpu"), "ppo"
+
+
+def export_mlp_weights(model, algo: str) -> list[dict] | None:
+    """Extract linear layer weights/biases from DQN q_net for 0.04ms synchronous JS inference."""
+    if algo != "dqn" or not hasattr(model, "q_net") or not hasattr(model.q_net, "q_net"):
+        return None
+    linears = [m for m in model.q_net.q_net if isinstance(m, torch.nn.Linear)]
+    if not linears:
+        return None
+    layers = []
+    for idx, layer in enumerate(linears):
+        layers.append(
+            {
+                "w": layer.weight.detach().cpu().float().tolist(),
+                "b": layer.bias.detach().cpu().float().tolist(),
+                "relu": idx < len(linears) - 1,
+            }
+        )
+    return layers
 
 
 def resolve_local_model(preferred: str) -> str | None:
@@ -39,6 +58,7 @@ class ModelLoader:
         self.redis_cache_path = os.path.join(self.tmpdir, "champion.zip")
         self.model = None
         self.algo = None
+        self.weights = None
         self.frame_skip = FRAME_SKIP
         self.version_key = None
         self.client = None
@@ -62,10 +82,12 @@ class ModelLoader:
                         pulled, meta = pull_latest_model(client, self.redis_cache_path)
                         if pulled:
                             self.model, self.algo = _load_any_model(self.redis_cache_path)
+                            self.weights = export_mlp_weights(self.model, self.algo)
                             self.frame_skip = int(meta.get("frame_skip", FRAME_SKIP)) if meta else FRAME_SKIP
                             self.version_key = vkey
                             print(
                                 f"Loaded Redis champion ({self.algo}, frame_skip={self.frame_skip}, "
+                                f"js_layers={len(self.weights) if self.weights else 0}, "
                                 f"avg={meta.get('avg_score', 0):.2f}, max={meta.get('max_score', 0)})"
                             )
                             return True
@@ -81,6 +103,7 @@ class ModelLoader:
             if vkey != self.version_key:
                 try:
                     self.model, self.algo = _load_any_model(local_path)
+                    self.weights = export_mlp_weights(self.model, self.algo)
                     self.frame_skip = FRAME_SKIP
                     self.version_key = vkey
                     print(f"Loaded local model from {local_path} ({self.algo})")
@@ -100,6 +123,70 @@ PRESERVE_WEBGL_INIT_JS = """
     return origGetContext.call(this, type, attrs);
   };
 })();
+"""
+
+INSTALL_SYNC_BOT_JS = """
+() => {
+  window.__botModel = null;
+  window.__botFrameSkip = 4;
+  window.__botPlayTicks = 0;
+  window.__botDeadTicks = 0;
+
+  window.setFlappyBotModel = (layers, frameSkip) => {
+    window.__botModel = layers;
+    window.__botFrameSkip = Math.max(1, frameSkip || 4);
+    window.__botPlayTicks = 0;
+  };
+
+  function dqnForward(obs, layers) {
+    let x = obs;
+    for (let l = 0; l < layers.length; l++) {
+      const w = layers[l].w;
+      const b = layers[l].b;
+      const useRelu = layers[l].relu;
+      const out = new Float32Array(b.length);
+      for (let i = 0; i < b.length; i++) {
+        let sum = b[i];
+        const row = w[i];
+        for (let j = 0; j < row.length; j++) {
+          sum += row[j] * x[j];
+        }
+        out[i] = (useRelu && sum < 0) ? 0 : sum;
+      }
+      x = out;
+    }
+    return x[1] > x[0];
+  }
+
+  // Called synchronously inside Go WASM Game.Update() BEFORE g.Step() -> 0ms lag!
+  window.flappyBotDecide = (obs, state, score, tick) => {
+    if (state === 0) {
+      window.__botPlayTicks = 0;
+      window.__botDeadTicks = 0;
+      return true;
+    }
+    if (state === 2) {
+      window.__botPlayTicks = 0;
+      window.__botDeadTicks++;
+      if (window.__botDeadTicks > 25) {
+        window.__botDeadTicks = 0;
+        return true;
+      }
+      return false;
+    }
+    // state === 1 (statePlaying): exact frame_skip phase parity with gym_cli.go
+    window.__botDeadTicks = 0;
+    const t = window.__botPlayTicks;
+    window.__botPlayTicks = t + 1;
+    if (t % window.__botFrameSkip !== 0) {
+      return false;
+    }
+    if (window.__botModel && window.__botModel.length > 0) {
+      return dqnForward(obs, window.__botModel);
+    }
+    return obs[3] < -0.02;
+  };
+}
 """
 
 START_CANVAS_STREAM_JS = """
@@ -141,7 +228,7 @@ def main():
     loader = ModelLoader(model_path, redis_url)
     loader.refresh()
     print(
-        f"Starting zero-lag Playwright AI player -> {target_url} as {username} "
+        f"Starting synchronous-JS Playwright AI player -> {target_url} as {username} "
         f"(model_loaded={loader.model is not None}, frame_skip={loader.frame_skip}, stream_fps={stream_fps})"
     )
 
@@ -154,79 +241,46 @@ def main():
         page.add_init_script(PRESERVE_WEBGL_INIT_JS)
         page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
 
+        # Install synchronous in-browser DQN evaluator before logging in / starting WASM
+        page.evaluate(INSTALL_SYNC_BOT_JS)
+        if loader.weights:
+            page.evaluate("([w, fs]) => window.setFlappyBotModel(w, fs)", [loader.weights, loader.frame_skip])
+
         # Log in with username-only form
         page.fill("#username-input", username)
         page.click("#login-box button[type='submit']")
 
         # Wait for WASM to start publishing window.flappyState
         page.wait_for_function("() => window.flappyState !== undefined", timeout=60000)
-        # Start in-browser canvas-only MJPEG uploader (zero Playwright screenshot latency)
         page.evaluate(START_CANVAS_STREAM_JS, stream_fps)
-        print(f"WASM game loaded! Tick-synced control + in-browser {stream_fps:.0f} FPS canvas stream active.")
+        print(f"WASM game loaded! Synchronous in-tick DQN active + {stream_fps:.0f} FPS canvas stream.")
 
         last_check = time.time()
         last_score = -1
         best_live_score = 0
-        last_action_tick = -999
-        last_action_time = 0.0
-        last_restart_time = 0.0
-
-        def trigger_flap(has_tick_hook: bool):
-            if has_tick_hook:
-                page.evaluate("() => { window.flappyBotFlap = true; }")
-            else:
-                page.keyboard.press("Space")
 
         while True:
             now = time.time()
             if now - last_check >= 15.0:
                 last_check = now
-                loader.refresh()
+                if loader.refresh() and loader.weights:
+                    page.evaluate(
+                        "([w, fs]) => window.setFlappyBotModel(w, fs)",
+                        [loader.weights, loader.frame_skip],
+                    )
+                    print("Pushed updated DQN weights into live browser session!")
 
             st = page.evaluate("() => window.flappyState")
-            state_code = int(st["state"])
-            score = int(st["score"])
-            tick = int(st.get("tick", 0))
-            has_tick_hook = "tick" in st and tick > 0
-
+            score = int(st.get("score", 0))
             if score != last_score:
                 if score > best_live_score:
                     best_live_score = score
                     print(f"[{username}] new live session best score={best_live_score}!")
-                elif score > 0 and score % 10 == 0:
+                elif score > 0 and score % 25 == 0:
                     print(f"[{username}] live score={score}")
                 last_score = score
 
-            if state_code == 0:  # stateTitle -> start immediately
-                if now - last_restart_time > 0.3:
-                    last_restart_time = now
-                    last_action_tick = -999
-                    trigger_flap(has_tick_hook)
-                time.sleep(0.05)
-            elif state_code == 2:  # stateGameOver -> restart after brief cooldown
-                if now - last_restart_time > 0.45:
-                    last_restart_time = now
-                    last_action_tick = -999
-                    trigger_flap(has_tick_hook)
-                time.sleep(0.05)
-            else:  # statePlaying -> act strictly every FRAME_SKIP game ticks
-                ready = (
-                    (tick < last_action_tick or (tick - last_action_tick) >= loader.frame_skip)
-                    if has_tick_hook
-                    else ((now - last_action_time) >= (loader.frame_skip / 60.0))
-                )
-                if ready:
-                    last_action_tick = tick
-                    last_action_time = now
-                    obs = np.array(st["obs"], dtype=np.float32)
-                    if loader.model is not None:
-                        action, _ = loader.model.predict(obs, deterministic=True)
-                        should_flap = int(action) == 1
-                    else:
-                        should_flap = float(obs[3]) < -0.02
-                    if should_flap:
-                        trigger_flap(has_tick_hook)
-                time.sleep(0.01)
+            time.sleep(0.5)
 
 
 if __name__ == "__main__":

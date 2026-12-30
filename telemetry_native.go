@@ -8,4 +8,4 @@ func reportGameOver(score int) {}
 
 func publishState(g *Game) {}
 
-func consumeBotFlap() bool { return false }
+func consumeBotFlap(g *Game) bool { return false }
