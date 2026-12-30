@@ -1,4 +1,4 @@
-//go:build !gym
+//go:build !gym && !bot
 
 package main
 

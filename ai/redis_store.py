@@ -6,6 +6,7 @@ import redis
 DEFAULT_REDIS_URL = "redis://flappy-bird-redis.flappy-bird.svc.cluster.local:6379/0"
 LATEST_MODEL_KEY = "flappy:dqn:latest:model"
 LATEST_META_KEY = "flappy:dqn:latest:meta"
+LATEST_WEIGHTS_KEY = "flappy:dqn:latest:weights"
 
 
 def get_redis_url(cli_url: str | None = None) -> str:
@@ -122,6 +123,11 @@ def promote_best_candidate(
     for path in dest_paths:
         atomic_write_bytes(path, model_bytes)
     return True
+
+
+def publish_latest_weights(client: redis.Redis, weights_payload: dict) -> None:
+    """Publish compact DQN MLP JSON weights to Redis for pure-Go 60Hz live bot inference."""
+    client.set(LATEST_WEIGHTS_KEY, json.dumps(weights_payload))
 
 
 def clear_run_candidates(client: redis.Redis, run_id: str) -> None:

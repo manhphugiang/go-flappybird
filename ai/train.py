@@ -79,7 +79,7 @@ def evaluate_model(
     bin_path: str | None,
     episodes: int,
     frame_skip: int = FRAME_SKIP,
-    max_steps: int = 10000,
+    max_steps: int = 30000,
     seed_base: int = 10000,
 ) -> tuple[float, int, list[int]]:
     """Evaluate a DQN model deterministically over N episodes.

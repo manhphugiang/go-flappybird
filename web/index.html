@@ -17,7 +17,7 @@
       overflow: hidden;
     }
     /* Position Ebitengine's auto-created canvas on the left */
-    canvas {
+    body > canvas {
       position: fixed !important;
       left: 0;
       top: 0;
@@ -134,18 +134,20 @@
       flex-direction: column;
       z-index: 20;
     }
-    #spectate-box img {
-      max-width: 100%;
-      max-height: calc(100vh - 48px);
-      object-fit: contain;
-      border-radius: 8px;
-      border: 1px solid #323956;
+    #spectate-canvas {
+      max-width: calc(100% - 24px);
+      max-height: calc(100vh - 54px);
+      aspect-ratio: 400 / 640;
+      border-radius: 10px;
+      border: 2px solid #323956;
+      box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
     }
     #spectate-label {
-      margin-top: 8px;
+      margin-top: 10px;
       font-size: 0.85rem;
       color: #10b981;
-      font-weight: 600;
+      font-weight: 700;
+      letter-spacing: 0.03em;
     }
     .score { font-weight: 700; color: #fbbf24; }
     .dim { color: #94a3b8; font-size: 0.8rem; }
@@ -155,8 +157,8 @@
   <div id="loading">Loading Flappy Bird WASM...</div>
 
   <div id="spectate-box">
-    <img id="spectate-img" alt="AI Bot Live Stream" />
-    <div id="spectate-label">SPECTATING ai_ppo_bot LIVE</div>
+    <canvas id="spectate-canvas" width="400" height="640"></canvas>
+    <div id="spectate-label">SPECTATING ai_ppo_bot LIVE · 60 FPS</div>
   </div>
 
   <div id="login-overlay">
@@ -186,7 +188,7 @@
         <strong id="total-users">0</strong>
       </div>
       <div style="margin-top:8px;">
-        <button id="spectate-btn" style="width:100%;">Watch ai_ppo_bot Live</button>
+        <button id="spectate-btn" style="width:100%;">Watch ai_ppo_bot Live (60 FPS)</button>
       </div>
     </div>
 
@@ -214,19 +216,204 @@
     const histEl = document.getElementById("history-list");
     const spectateBtn = document.getElementById("spectate-btn");
     const spectateBox = document.getElementById("spectate-box");
-    const spectateImg = document.getElementById("spectate-img");
+    const spectateCanvas = document.getElementById("spectate-canvas");
+    const spectateLabel = document.getElementById("spectate-label");
+    const sctx = spectateCanvas.getContext("2d");
 
+    // True 60 FPS Live Spectator driven by 60Hz Redis Pub/Sub SSE state frames
     let spectating = false;
+    let liveES = null;
+    let latestFrame = null;
+    let rafId = null;
+    let rxCount = 0;
+    let rxFps = 0;
+    let lastFpsTs = performance.now();
+
+    function drawSpectateFrame(f) {
+      const W = 400, H = 640, GH = 84, groundY = H - GH;
+      const pipeW = 64, pipeGap = 148, birdX = 104, birdR = 15;
+
+      // Sky
+      sctx.fillStyle = "#70c5ce";
+      sctx.fillRect(0, 0, W, groundY);
+      sctx.fillStyle = "#a8e4e8";
+      sctx.fillRect(0, groundY - 140, W, 140);
+
+      // Far cityscape silhouette
+      sctx.fillStyle = "#8cd0d4";
+      for (let bx = 0; bx < W; bx += 42) {
+        const bh = 42 + ((bx * 37) % 58);
+        sctx.fillRect(bx, groundY - bh, 36, bh);
+      }
+
+      // Clouds
+      sctx.fillStyle = "rgba(248, 252, 255, 0.92)";
+      const clouds = (f && f.c) || [[60, 95, 1], [210, 65, 0.8], [340, 130, 1.15]];
+      for (const [cx, cy, sc] of clouds) {
+        sctx.beginPath();
+        sctx.arc(cx, cy, 18 * sc, 0, Math.PI * 2);
+        sctx.arc(cx + 16 * sc, cy - 6 * sc, 22 * sc, 0, Math.PI * 2);
+        sctx.arc(cx + 34 * sc, cy, 16 * sc, 0, Math.PI * 2);
+        sctx.fill();
+      }
+
+      // Pipes
+      if (f && f.p) {
+        for (const [px, gapY] of f.p) {
+          const topH = Math.max(0, gapY - pipeGap / 2);
+          const botY = gapY + pipeGap / 2;
+          const botH = Math.max(0, groundY - botY);
+
+          const drawPipe = (x, y, w, h, lipY) => {
+            if (h <= 0) return;
+            sctx.fillStyle = "#73bf2e";
+            sctx.fillRect(x, y, w, h);
+            sctx.fillStyle = "#9ce056";
+            sctx.fillRect(x + 6, y, 10, h);
+            sctx.fillStyle = "#53941c";
+            sctx.fillRect(x + w - 12, y, 12, h);
+            sctx.strokeStyle = "#2e4818";
+            sctx.lineWidth = 2.5;
+            sctx.strokeRect(x, y, w, h);
+            // Cap lip
+            sctx.fillStyle = "#73bf2e";
+            sctx.fillRect(x - 4, lipY, w + 8, 24);
+            sctx.fillStyle = "#9ce056";
+            sctx.fillRect(x + 2, lipY + 2, 10, 20);
+            sctx.strokeRect(x - 4, lipY, w + 8, 24);
+          };
+
+          drawPipe(px, 0, pipeW, topH, Math.max(0, topH - 24));
+          drawPipe(px, botY, pipeW, botH, botY);
+        }
+      }
+
+      // Scrolling ground
+      sctx.fillStyle = "#ded895";
+      sctx.fillRect(0, groundY, W, GH);
+      sctx.fillStyle = "#73bf2e";
+      sctx.fillRect(0, groundY, W, 16);
+      const goff = (f && f.g) || 0;
+      sctx.fillStyle = "#9ce056";
+      for (let gx = -24; gx < W + 24; gx += 24) {
+        sctx.beginPath();
+        sctx.moveTo(gx - goff, groundY + 16);
+        sctx.lineTo(gx + 10 - goff, groundY);
+        sctx.lineTo(gx + 18 - goff, groundY);
+        sctx.lineTo(gx + 8 - goff, groundY + 16);
+        sctx.fill();
+      }
+      sctx.fillStyle = "#2e4818";
+      sctx.fillRect(0, groundY, W, 3);
+      sctx.fillRect(0, groundY + 16, W, 2);
+
+      // Bird
+      const by = (f && typeof f.y === "number") ? f.y : 256;
+      const ang = (f && f.a) || 0;
+      const wp = (f && f.w) || 0;
+      sctx.save();
+      sctx.translate(birdX, by);
+      sctx.rotate(ang);
+      // Body
+      sctx.fillStyle = "#f7d02c";
+      sctx.strokeStyle = "#403018";
+      sctx.lineWidth = 2.5;
+      sctx.beginPath();
+      sctx.ellipse(0, 0, birdR + 2, birdR, 0, 0, Math.PI * 2);
+      sctx.fill();
+      sctx.stroke();
+      // Belly
+      sctx.fillStyle = "#fcee98";
+      sctx.beginPath();
+      sctx.ellipse(2, 5, 10, 6, 0, 0, Math.PI * 2);
+      sctx.fill();
+      // Wing
+      sctx.fillStyle = "#fffae0";
+      sctx.beginPath();
+      sctx.ellipse(-5, 2 + Math.sin(wp) * 3.5, 8, 5, -0.2, 0, Math.PI * 2);
+      sctx.fill();
+      sctx.stroke();
+      // Eye
+      sctx.fillStyle = "#fff";
+      sctx.beginPath();
+      sctx.arc(7, -5, 5.5, 0, Math.PI * 2);
+      sctx.fill();
+      sctx.stroke();
+      sctx.fillStyle = "#111";
+      sctx.beginPath();
+      sctx.arc(9, -5, 2.2, 0, Math.PI * 2);
+      sctx.fill();
+      // Beak
+      sctx.fillStyle = "#f06c24";
+      sctx.beginPath();
+      sctx.moveTo(13, -1);
+      sctx.lineTo(24, 3);
+      sctx.lineTo(13, 7);
+      sctx.closePath();
+      sctx.fill();
+      sctx.stroke();
+      sctx.restore();
+
+      // Score HUD
+      const score = (f && f.s) || 0;
+      sctx.font = "bold 46px system-ui, sans-serif";
+      sctx.textAlign = "center";
+      sctx.lineWidth = 5;
+      sctx.strokeStyle = "rgba(0,0,0,0.65)";
+      sctx.strokeText(String(score), W / 2, 68);
+      sctx.fillStyle = "#ffffff";
+      sctx.fillText(String(score), W / 2, 68);
+
+      // Live badge overlay
+      sctx.font = "bold 12px system-ui, sans-serif";
+      sctx.textAlign = "left";
+      sctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+      sctx.fillRect(10, 10, 152, 24);
+      sctx.fillStyle = "#34d399";
+      sctx.fillText(`AI LIVE · ${rxFps} FPS · BEST ${(f && f.b) || 0}`, 18, 26);
+
+      if (!f) {
+        sctx.font = "bold 18px system-ui, sans-serif";
+        sctx.textAlign = "center";
+        sctx.fillStyle = "#0f172a";
+        sctx.fillText("Connecting to 60Hz AI stream...", W / 2, H / 2);
+      }
+    }
+
+    function spectateLoop(now) {
+      if (!spectating) return;
+      if (now - lastFpsTs >= 1000) {
+        rxFps = rxCount;
+        rxCount = 0;
+        lastFpsTs = now;
+        const avgStr = latestFrame && latestFrame.avg ? ` · DQN EVAL AVG ${latestFrame.avg}` : "";
+        spectateLabel.textContent = `SPECTATING ai_ppo_bot LIVE · ${rxFps} FPS${avgStr}`;
+      }
+      drawSpectateFrame(latestFrame);
+      rafId = requestAnimationFrame(spectateLoop);
+    }
+
     spectateBtn.addEventListener("click", () => {
       spectating = !spectating;
       if (spectating) {
-        spectateImg.src = "/api/ai-stream?t=" + Date.now();
         spectateBox.style.display = "flex";
         spectateBtn.textContent = "Back to My Game";
+        rxCount = 0;
+        rxFps = 0;
+        lastFpsTs = performance.now();
+        liveES = new EventSource("/api/ai-live");
+        liveES.addEventListener("frame", (e) => {
+          try {
+            latestFrame = JSON.parse(e.data);
+            rxCount++;
+          } catch {}
+        });
+        rafId = requestAnimationFrame(spectateLoop);
       } else {
-        spectateImg.src = "";
+        if (liveES) { liveES.close(); liveES = null; }
+        if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
         spectateBox.style.display = "none";
-        spectateBtn.textContent = "Watch ai_ppo_bot Live";
+        spectateBtn.textContent = "Watch ai_ppo_bot Live (60 FPS)";
       }
     });
 

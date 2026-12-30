@@ -10,11 +10,13 @@ COPY . .
 RUN GOOS=js GOARCH=wasm go build -o /out/static/flappy.wasm . && \
     cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" /out/static/ && \
     cp web/index.html /out/static/ && \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /out/flappy-server ./server
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /out/flappy-server ./server && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -tags bot -o /out/flappy-bot .
 
 FROM gcr.io/distroless/static-debian12:nonroot
 WORKDIR /app
 COPY --from=builder /out/flappy-server /app/flappy-server
+COPY --from=builder /out/flappy-bot /app/flappy-bot
 COPY --from=builder /out/static /app/static
 ENV STATIC_DIR=/app/static
 ENV PORT=8080

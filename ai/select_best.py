@@ -3,6 +3,8 @@ import json
 import os
 import sys
 import time
+import torch
+from stable_baselines3 import DQN
 from redis_store import (
     clear_run_candidates,
     connect_redis,
@@ -10,8 +12,38 @@ from redis_store import (
     get_redis_url,
     list_worker_candidates,
     promote_best_candidate,
+    publish_latest_weights,
     sync_latest_model_to_paths,
 )
+
+
+def export_dqn_weights(model_path: str, meta: dict) -> dict | None:
+    """Export DQN MLP weights to compact JSON for pure-Go 60Hz flappy-bot."""
+    try:
+        model = DQN.load(model_path, device="cpu")
+        linears = [m for m in model.q_net.q_net if isinstance(m, torch.nn.Linear)]
+        if not linears:
+            return None
+        layers = []
+        for idx, layer in enumerate(linears):
+            layers.append(
+                {
+                    "w": layer.weight.detach().cpu().float().tolist(),
+                    "b": layer.bias.detach().cpu().float().tolist(),
+                    "relu": idx < len(linears) - 1,
+                }
+            )
+        return {
+            "frame_skip": int(meta.get("frame_skip", 4)),
+            "avg_score": float(meta.get("avg_score", 0.0)),
+            "max_score": int(meta.get("max_score", 0)),
+            "promoted_at": float(meta.get("promoted_at", time.time())),
+            "run_id": str(meta.get("run_id", "")),
+            "layers": layers,
+        }
+    except Exception as exc:
+        print(f"Warning: failed to export DQN JSON weights ({exc})", file=sys.stderr)
+        return None
 
 
 def run_select_best(
@@ -74,12 +106,19 @@ def run_select_best(
                 file=sys.stderr,
             )
             return 1
+        weights = export_dqn_weights(dest_paths[0], promoted_meta)
+        if weights:
+            publish_latest_weights(client, weights)
         status_msg = (
             f"PROMOTED worker={best_wid} (avg={best_avg:.2f}, max={best_max}) "
-            f"over previous champion (avg={prev_avg:.2f}, max={prev_max})"
+            f"over previous champion (avg={prev_avg:.2f}, max={prev_max}) + exported JSON weights"
         )
     else:
         sync_latest_model_to_paths(client, dest_paths)
+        if prev_meta and os.path.exists(dest_paths[0]):
+            weights = export_dqn_weights(dest_paths[0], prev_meta)
+            if weights:
+                publish_latest_weights(client, weights)
         status_msg = (
             f"KEPT existing champion (avg={prev_avg:.2f}, max={prev_max}); "
             f"run best worker={best_wid} scored avg={best_avg:.2f}, max={best_max}"

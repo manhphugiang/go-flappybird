@@ -373,6 +373,49 @@ func main() {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
+	mux.HandleFunc("/api/ai-live", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+
+		if st.rdb == nil {
+			http.Error(w, "redis unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if latest, err := st.rdb.Get(r.Context(), "flappy:live_frame:latest").Result(); err == nil && latest != "" {
+			fmt.Fprintf(w, "event: frame\ndata: %s\n\n", latest)
+			flusher.Flush()
+		}
+
+		pubsub := st.rdb.Subscribe(r.Context(), "flappy:live_frame")
+		defer pubsub.Close()
+		ch := pubsub.Channel(redis.WithChannelSize(256))
+		keepalive := time.NewTicker(15 * time.Second)
+		defer keepalive.Stop()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case msg, ok := <-ch:
+				if !ok {
+					return
+				}
+				fmt.Fprintf(w, "event: frame\ndata: %s\n\n", msg.Payload)
+				flusher.Flush()
+			case <-keepalive.C:
+				fmt.Fprintf(w, ": keepalive\n\n")
+				flusher.Flush()
+			}
+		}
+	})
+
 	mux.HandleFunc("/api/ai-stream", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
 		w.Header().Set("Cache-Control", "no-cache")
