@@ -213,6 +213,9 @@ func (g *Game) Step(flap bool) {
 				if g.score > g.bestScore {
 					g.bestScore = g.score
 				}
+				if g.score == 1 || g.score%25 == 0 {
+					reportLiveScore(g.score)
+				}
 				if g.sound != nil {
 					g.sound.PlayScore()
 				}

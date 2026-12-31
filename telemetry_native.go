@@ -4,6 +4,8 @@ package main
 
 func reportGameStart() {}
 
+func reportLiveScore(score int) {}
+
 func reportGameOver(score int) {}
 
 func publishState(g *Game) {}

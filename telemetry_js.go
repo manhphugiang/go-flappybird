@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"strings"
 	"syscall/js"
@@ -41,6 +42,14 @@ func reportGameStart() {
 	})
 }
 
+func reportLiveScore(score int) {
+	sendTelemetry(map[string]any{
+		"type":     "live",
+		"username": currentUsername(),
+		"score":    score,
+	})
+}
+
 func reportGameOver(score int) {
 	sendTelemetry(map[string]any{
 		"type":     "gameover",
@@ -49,14 +58,58 @@ func reportGameOver(score int) {
 	})
 }
 
+type wasmLiveFrame struct {
+	Y     float64      `json:"y"`
+	A     float64      `json:"a"`
+	W     float64      `json:"w"`
+	G     float64      `json:"g"`
+	Score int          `json:"s"`
+	Best  int          `json:"b"`
+	State int          `json:"st"`
+	Pipes [][3]float64 `json:"p"`
+	Cloud [][3]float64 `json:"c"`
+}
+
+func round1f(v float64) float64 { return math.Round(v*10) / 10 }
+func round2f(v float64) float64 { return math.Round(v*100) / 100 }
+
 func publishState(g *Game) {
+	global := js.Global()
 	obs := g.Observation()
-	js.Global().Set("flappyState", map[string]any{
+	global.Set("flappyState", map[string]any{
 		"obs":   []any{obs[0], obs[1], obs[2], obs[3]},
 		"state": int(g.state),
 		"score": g.score,
 		"tick":  g.tick,
 	})
+
+	// If the AI browser spectator installed window.flappyOnFrame, emit compact
+	// vector state synchronously on every game tick (zero JPEG overhead).
+	onFrame := global.Get("flappyOnFrame")
+	if onFrame.Type() == js.TypeFunction {
+		pipes := make([][3]float64, 0, len(g.pipes))
+		for _, p := range g.pipes {
+			pipes = append(pipes, [3]float64{round1f(p.x), round1f(p.gapY), pipeGap})
+		}
+		clouds := make([][3]float64, 0, len(g.clouds))
+		for _, c := range g.clouds {
+			clouds = append(clouds, [3]float64{round1f(c.x), round1f(c.y), round2f(c.scale)})
+		}
+		frame := wasmLiveFrame{
+			Y:     round1f(g.birdY),
+			A:     round2f(g.birdAngle),
+			W:     round2f(g.wingPhase),
+			G:     round1f(g.groundOffset),
+			Score: g.score,
+			Best:  g.bestScore,
+			State: int(g.state),
+			Pipes: pipes,
+			Cloud: clouds,
+		}
+		if b, err := json.Marshal(frame); err == nil {
+			onFrame.Invoke(string(b))
+		}
+	}
 }
 
 func consumeBotFlap(g *Game) bool {

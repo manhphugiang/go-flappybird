@@ -1,12 +1,20 @@
+import json
 import os
 import sys
 import tempfile
 import time
+import urllib.request
 import torch
 from playwright.sync_api import sync_playwright
 from stable_baselines3 import DQN, PPO
 from flappy_env import FRAME_SKIP
-from redis_store import connect_redis, get_latest_meta, get_redis_url, pull_latest_model
+from redis_store import (
+    LATEST_WEIGHTS_KEY,
+    connect_redis,
+    get_latest_meta,
+    get_redis_url,
+    pull_latest_model,
+)
 
 
 def _load_any_model(path: str):
@@ -35,31 +43,17 @@ def export_mlp_weights(model, algo: str) -> list[dict] | None:
     return layers
 
 
-def resolve_local_model(preferred: str) -> str | None:
-    model_dir = os.path.dirname(preferred) or "/models"
-    for p in (
-        preferred,
-        os.path.join(model_dir, "flappy_dqn_latest.zip"),
-        os.path.join(model_dir, "dqn_flappy.zip"),
-        os.path.join(model_dir, "flappy_ppo_latest.zip"),
-    ):
-        if os.path.exists(p):
-            return p
-    return None
-
-
 class ModelLoader:
-    """Hot-reloads the champion RL model from Redis (primary) or PVC (fallback)."""
+    """Hot-reloads the champion DQN weights directly from Redis (no PVC required)."""
 
-    def __init__(self, preferred_path: str, redis_url: str):
-        self.preferred_path = preferred_path
+    def __init__(self, redis_url: str):
         self.redis_url = redis_url
         self.tmpdir = tempfile.mkdtemp(prefix="flappy_player_")
         self.redis_cache_path = os.path.join(self.tmpdir, "champion.zip")
-        self.model = None
-        self.algo = None
         self.weights = None
         self.frame_skip = FRAME_SKIP
+        self.avg_score = 0.0
+        self.max_score = 0
         self.version_key = None
         self.client = None
 
@@ -73,68 +67,76 @@ class ModelLoader:
 
     def refresh(self) -> bool:
         client = self._ensure_redis()
-        if client is not None:
-            try:
-                meta = get_latest_meta(client)
-                if meta is not None:
-                    vkey = ("redis", meta.get("promoted_at"), meta.get("run_id"))
-                    if vkey != self.version_key:
-                        pulled, meta = pull_latest_model(client, self.redis_cache_path)
-                        if pulled:
-                            self.model, self.algo = _load_any_model(self.redis_cache_path)
-                            self.weights = export_mlp_weights(self.model, self.algo)
+        if client is None:
+            return False
+        try:
+            # Fast path: pre-exported compact JSON weights
+            raw_weights = client.get(LATEST_WEIGHTS_KEY)
+            if raw_weights:
+                payload = json.loads(raw_weights.decode("utf-8") if isinstance(raw_weights, bytes) else str(raw_weights))
+                vkey = ("weights", payload.get("promoted_at"), payload.get("run_id"))
+                if vkey != self.version_key and payload.get("layers"):
+                    self.weights = payload["layers"]
+                    self.frame_skip = int(payload.get("frame_skip", FRAME_SKIP))
+                    self.avg_score = float(payload.get("avg_score", 0.0))
+                    self.max_score = int(payload.get("max_score", 0))
+                    self.version_key = vkey
+                    print(
+                        f"Loaded Redis DQN weights (layers={len(self.weights)}, frame_skip={self.frame_skip}, "
+                        f"avg={self.avg_score:.2f}, max={self.max_score})"
+                    )
+                    return True
+                return False
+
+            # Fallback: extract directly from champion model zip in Redis
+            meta = get_latest_meta(client)
+            if meta is not None:
+                vkey = ("model", meta.get("promoted_at"), meta.get("run_id"))
+                if vkey != self.version_key:
+                    pulled, meta = pull_latest_model(client, self.redis_cache_path)
+                    if pulled:
+                        model, algo = _load_any_model(self.redis_cache_path)
+                        weights = export_mlp_weights(model, algo)
+                        if weights:
+                            self.weights = weights
                             self.frame_skip = int(meta.get("frame_skip", FRAME_SKIP)) if meta else FRAME_SKIP
+                            self.avg_score = float(meta.get("avg_score", 0.0)) if meta else 0.0
+                            self.max_score = int(meta.get("max_score", 0)) if meta else 0
                             self.version_key = vkey
                             print(
-                                f"Loaded Redis champion ({self.algo}, frame_skip={self.frame_skip}, "
-                                f"js_layers={len(self.weights) if self.weights else 0}, "
-                                f"avg={meta.get('avg_score', 0):.2f}, max={meta.get('max_score', 0)})"
+                                f"Loaded Redis champion zip ({algo}, frame_skip={self.frame_skip}, "
+                                f"avg={self.avg_score:.2f}, max={self.max_score})"
                             )
                             return True
-                    return False
-            except Exception as exc:
-                print(f"Redis model check failed ({exc}); falling back to local PVC")
-                self.client = None
-
-        local_path = resolve_local_model(self.preferred_path)
-        if local_path:
-            mtime = os.path.getmtime(local_path)
-            vkey = ("file", local_path, mtime)
-            if vkey != self.version_key:
-                try:
-                    self.model, self.algo = _load_any_model(local_path)
-                    self.weights = export_mlp_weights(self.model, self.algo)
-                    self.frame_skip = FRAME_SKIP
-                    self.version_key = vkey
-                    print(f"Loaded local model from {local_path} ({self.algo})")
-                    return True
-                except Exception as exc:
-                    print(f"Local model load error: {exc}")
+        except Exception as exc:
+            print(f"Redis model refresh failed ({exc})")
+            self.client = None
         return False
 
 
-PRESERVE_WEBGL_INIT_JS = """
-(() => {
-  const origGetContext = HTMLCanvasElement.prototype.getContext;
-  HTMLCanvasElement.prototype.getContext = function(type, attrs) {
-    if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
-      attrs = Object.assign({}, attrs, { preserveDrawingBuffer: true });
-    }
-    return origGetContext.call(this, type, attrs);
-  };
-})();
-"""
+def fetch_wasm_version(target_url: str) -> str | None:
+    """Check /flappy.wasm metadata so Chromium auto-reloads whenever the game pods update."""
+    url = target_url.rstrip("/") + "/flappy.wasm"
+    try:
+        req = urllib.request.Request(url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            return f"{resp.headers.get('Content-Length')}:{resp.headers.get('Last-Modified')}:{resp.headers.get('ETag')}"
+    except Exception:
+        return None
 
-INSTALL_SYNC_BOT_JS = """
+
+INSTALL_BOT_AND_STREAM_JS = """
 () => {
   window.__botModel = null;
   window.__botFrameSkip = 4;
+  window.__botAvgScore = 0;
   window.__botPlayTicks = 0;
   window.__botDeadTicks = 0;
 
-  window.setFlappyBotModel = (layers, frameSkip) => {
+  window.setFlappyBotModel = (layers, frameSkip, avgScore) => {
     window.__botModel = layers;
     window.__botFrameSkip = Math.max(1, frameSkip || 4);
+    window.__botAvgScore = avgScore || 0;
     window.__botPlayTicks = 0;
   };
 
@@ -174,7 +176,6 @@ INSTALL_SYNC_BOT_JS = """
       }
       return false;
     }
-    // state === 1 (statePlaying): exact frame_skip phase parity with gym_cli.go
     window.__botDeadTicks = 0;
     const t = window.__botPlayTicks;
     window.__botPlayTicks = t + 1;
@@ -186,33 +187,42 @@ INSTALL_SYNC_BOT_JS = """
     }
     return obs[3] < -0.02;
   };
+
+  // Native WebSocket broadcaster: sends 200-byte vector frames straight to flappy-bird /api/ai-ws
+  let ws = null;
+  function connectWS() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${proto}//${location.host}/api/ai-ws`);
+    ws.onclose = () => { setTimeout(connectWS, 1000); };
+    ws.onerror = () => { try { ws.close(); } catch (e) {} };
+  }
+  connectWS();
+
+  window.flappyOnFrame = (frameJson) => {
+    if (!ws || ws.readyState !== 1) return;
+    if (ws.bufferedAmount > 16384) return;
+    if (window.__botAvgScore > 0 && frameJson.endsWith('}')) {
+      ws.send(frameJson.slice(0, -1) + ',"avg":' + window.__botAvgScore.toFixed(1) + '}');
+    } else {
+      ws.send(frameJson);
+    }
+  };
 }
 """
 
-START_CANVAS_STREAM_JS = """
-(fps) => {
-  if (window.__aiFrameStreamerStarted) return;
-  window.__aiFrameStreamerStarted = true;
-  const intervalMs = Math.max(50, Math.round(1000 / Math.max(1, fps)));
-  let inFlight = false;
-  setInterval(() => {
-    if (inFlight) return;
-    const c = document.querySelector('canvas');
-    if (!c || c.width === 0 || c.height === 0) return;
-    inFlight = true;
-    c.toBlob((blob) => {
-      if (!blob) { inFlight = false; return; }
-      fetch('/api/ai-frame', {
-        method: 'POST',
-        headers: { 'Content-Type': 'image/jpeg' },
-        body: blob,
-      })
-        .catch(() => {})
-        .finally(() => { inFlight = false; });
-    }, 'image/jpeg', 0.6);
-  }, intervalMs);
-}
-"""
+
+def boot_game_session(page, target_url: str, username: str, loader: ModelLoader):
+    page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+    page.evaluate(INSTALL_BOT_AND_STREAM_JS)
+    if loader.weights:
+        page.evaluate(
+            "([w, fs, avg]) => window.setFlappyBotModel(w, fs, avg)",
+            [loader.weights, loader.frame_skip, loader.avg_score],
+        )
+    page.fill("#username-input", username)
+    page.click("#login-box button[type='submit']")
+    page.wait_for_function("() => window.flappyState !== undefined", timeout=60000)
+    print(f"Chromium user logged in as {username} -> WASM loaded with synchronous DQN + 60Hz WS stream!")
 
 
 def main():
@@ -221,66 +231,74 @@ def main():
 
     target_url = os.environ.get("TARGET_URL", "http://flappy-bird.flappy-bird.svc.cluster.local/")
     username = os.environ.get("BOT_USERNAME", "ai_ppo_bot")
-    model_path = os.environ.get("MODEL_PATH", "/models/flappy_dqn_latest.zip")
     redis_url = get_redis_url()
-    stream_fps = float(os.environ.get("STREAM_FPS", "12.0"))
 
-    loader = ModelLoader(model_path, redis_url)
+    loader = ModelLoader(redis_url)
     loader.refresh()
+    wasm_ver = fetch_wasm_version(target_url)
     print(
-        f"Starting synchronous-JS Playwright AI player -> {target_url} as {username} "
-        f"(model_loaded={loader.model is not None}, frame_skip={loader.frame_skip}, stream_fps={stream_fps})"
+        f"Starting real Chromium AI user -> {target_url} as {username} "
+        f"(weights_loaded={loader.weights is not None}, frame_skip={loader.frame_skip}, wasm_ver={wasm_ver})"
     )
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
-            args=["--disable-dev-shm-usage", "--no-sandbox"],
+            args=[
+                "--disable-dev-shm-usage",
+                "--no-sandbox",
+                "--disable-gpu-vsync",
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+            ],
         )
-        page = browser.new_page(viewport={"width": 900, "height": 700})
-        page.add_init_script(PRESERVE_WEBGL_INIT_JS)
-        page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+        page = browser.new_page(viewport={"width": 440, "height": 640})
+        boot_game_session(page, target_url, username, loader)
 
-        # Install synchronous in-browser DQN evaluator before logging in / starting WASM
-        page.evaluate(INSTALL_SYNC_BOT_JS)
-        if loader.weights:
-            page.evaluate("([w, fs]) => window.setFlappyBotModel(w, fs)", [loader.weights, loader.frame_skip])
-
-        # Log in with username-only form
-        page.fill("#username-input", username)
-        page.click("#login-box button[type='submit']")
-
-        # Wait for WASM to start publishing window.flappyState
-        page.wait_for_function("() => window.flappyState !== undefined", timeout=60000)
-        page.evaluate(START_CANVAS_STREAM_JS, stream_fps)
-        print(f"WASM game loaded! Synchronous in-tick DQN active + {stream_fps:.0f} FPS canvas stream.")
-
-        last_check = time.time()
+        last_model_check = time.time()
+        last_wasm_check = time.time()
         last_score = -1
         best_live_score = 0
 
         while True:
             now = time.time()
-            if now - last_check >= 15.0:
-                last_check = now
+            if now - last_model_check >= 15.0:
+                last_model_check = now
                 if loader.refresh() and loader.weights:
                     page.evaluate(
-                        "([w, fs]) => window.setFlappyBotModel(w, fs)",
-                        [loader.weights, loader.frame_skip],
+                        "([w, fs, avg]) => window.setFlappyBotModel(w, fs, avg)",
+                        [loader.weights, loader.frame_skip, loader.avg_score],
                     )
-                    print("Pushed updated DQN weights into live browser session!")
+                    print("Hot-pushed updated DQN weights into live Chromium session!")
 
-            st = page.evaluate("() => window.flappyState")
-            score = int(st.get("score", 0))
-            if score != last_score:
-                if score > best_live_score:
-                    best_live_score = score
-                    print(f"[{username}] new live session best score={best_live_score}!")
-                elif score > 0 and score % 25 == 0:
-                    print(f"[{username}] live score={score}")
-                last_score = score
+            if now - last_wasm_check >= 30.0:
+                last_wasm_check = now
+                new_ver = fetch_wasm_version(target_url)
+                if new_ver and wasm_ver and new_ver != wasm_ver:
+                    print(f"Detected updated flappy.wasm ({wasm_ver} -> {new_ver}); reloading Chromium!")
+                    wasm_ver = new_ver
+                    boot_game_session(page, target_url, username, loader)
+                    last_score = -1
+                    continue
+                elif new_ver and not wasm_ver:
+                    wasm_ver = new_ver
 
-            time.sleep(0.5)
+            try:
+                st = page.evaluate("() => window.flappyState")
+                score = int(st.get("score", 0))
+                if score != last_score:
+                    if score > best_live_score:
+                        best_live_score = score
+                        if score == 1 or score % 25 == 0 or score <= 5:
+                            print(f"[{username}] new live Chromium best score={best_live_score}!")
+                    elif score > 0 and score % 50 == 0:
+                        print(f"[{username}] live Chromium score={score}")
+                    last_score = score
+            except Exception as exc:
+                print(f"Page eval error ({exc}); reloading Chromium session...")
+                boot_game_session(page, target_url, username, loader)
+
+            time.sleep(1.0)
 
 
 if __name__ == "__main__":

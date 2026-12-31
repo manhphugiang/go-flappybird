@@ -257,11 +257,14 @@
         sctx.fill();
       }
 
-      // Pipes
+      // Pipes (supports dynamic gapH per pipe as game difficulty scales!)
       if (f && f.p) {
-        for (const [px, gapY] of f.p) {
-          const topH = Math.max(0, gapY - pipeGap / 2);
-          const botY = gapY + pipeGap / 2;
+        for (const pipe of f.p) {
+          const px = pipe[0];
+          const gapY = pipe[1];
+          const curGap = pipe.length >= 3 && pipe[2] > 0 ? pipe[2] : pipeGap;
+          const topH = Math.max(0, gapY - curGap / 2);
+          const botY = gapY + curGap / 2;
           const botH = Math.max(0, groundY - botY);
 
           const drawPipe = (x, y, w, h, lipY) => {

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -100,6 +101,42 @@ func (s *store) login(ctx context.Context, username string) error {
 	s.users[u] = struct{}{}
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *store) recordLiveScore(ctx context.Context, username string, score int64) {
+	u := sanitizeUser(username)
+	ev := gameEvent{
+		Type:      "live",
+		Username:  u,
+		Score:     score,
+		Timestamp: time.Now().UTC().Format("15:04:05"),
+	}
+	payload, _ := json.Marshal(ev)
+
+	if s.rdb != nil {
+		pipe := s.rdb.Pipeline()
+		pipe.SAdd(ctx, "flappy:users", u)
+		pipe.ZAddArgs(ctx, "flappy:leaderboard", redis.ZAddArgs{
+			GT:      true,
+			Members: []redis.Z{{Score: float64(score), Member: u}},
+		})
+		pipe.Publish(ctx, "flappy:events", string(payload))
+		_, _ = pipe.Exec(ctx)
+		return
+	}
+
+	s.mu.Lock()
+	s.users[u] = struct{}{}
+	if score > s.leaderboard[u] {
+		s.leaderboard[u] = score
+	}
+	for ch := range s.subs {
+		select {
+		case ch <- payload:
+		default:
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *store) recordGameOver(ctx context.Context, username string, score int64) {
@@ -346,6 +383,14 @@ func main() {
 		switch ev.Type {
 		case "start":
 			gamesStart.Add(1)
+		case "live":
+			for {
+				cur := highScore.Load()
+				if ev.Score <= cur || highScore.CompareAndSwap(cur, ev.Score) {
+					break
+				}
+			}
+			st.recordLiveScore(r.Context(), ev.Username, ev.Score)
 		case "gameover":
 			gamesOver.Add(1)
 			for {
@@ -371,6 +416,32 @@ func main() {
 		}
 		st.setAIFrame(r.Context(), body)
 		w.WriteHeader(http.StatusNoContent)
+	})
+
+	wsUpgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+
+	mux.HandleFunc("/api/ai-ws", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := wsUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var n int64
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if st.rdb != nil && len(msg) > 0 {
+				_ = st.rdb.Publish(r.Context(), "flappy:live_frame", string(msg)).Err()
+				n++
+				if n%10 == 0 {
+					_ = st.rdb.Set(r.Context(), "flappy:live_frame:latest", msg, 15*time.Second).Err()
+				}
+			}
+		}
 	})
 
 	mux.HandleFunc("/api/ai-live", func(w http.ResponseWriter, r *http.Request) {
