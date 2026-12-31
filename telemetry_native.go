@@ -11,3 +11,5 @@ func reportGameOver(score int) {}
 func publishState(g *Game) {}
 
 func consumeBotFlap(g *Game) bool { return false }
+
+func applySpectateFrame(g *Game) bool { return false }

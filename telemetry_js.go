@@ -134,3 +134,46 @@ func consumeBotFlap(g *Game) bool {
 	}
 	return false
 }
+
+func applySpectateFrame(g *Game) bool {
+	global := js.Global()
+	reset := global.Get("flappyResetLocal")
+	if reset.Type() == js.TypeBoolean && reset.Bool() {
+		global.Set("flappyResetLocal", false)
+		g.resetToTitle()
+	}
+
+	mode := global.Get("flappySpectateMode")
+	if mode.Type() != js.TypeBoolean || !mode.Bool() {
+		return false
+	}
+
+	raw := global.Get("flappySpectateJSON")
+	if raw.Type() == js.TypeString && raw.String() != "" {
+		var f wasmLiveFrame
+		if err := json.Unmarshal([]byte(raw.String()), &f); err == nil {
+			g.birdY = f.Y
+			g.birdAngle = f.A
+			g.wingPhase = f.W
+			g.groundOffset = f.G
+			g.score = f.Score
+			g.bestScore = f.Best
+			g.state = gameState(f.State)
+
+			pipes := make([]pipePair, 0, len(f.Pipes))
+			for _, p := range f.Pipes {
+				pipes = append(pipes, pipePair{x: p[0], gapY: p[1]})
+			}
+			g.pipes = pipes
+
+			if len(f.Cloud) > 0 {
+				clouds := make([]cloud, 0, len(f.Cloud))
+				for _, c := range f.Cloud {
+					clouds = append(clouds, cloud{x: c[0], y: c[1], scale: c[2]})
+				}
+				g.clouds = clouds
+			}
+		}
+	}
+	return true
+}

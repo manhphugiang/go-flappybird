@@ -151,6 +151,9 @@ func flapTriggered() bool {
 
 // Update advances the game state by one tick (1/60s).
 func (g *Game) Update() error {
+	if applySpectateFrame(g) {
+		return nil
+	}
 	g.Step(flapTriggered() || consumeBotFlap(g))
 	publishState(g)
 	return nil
