@@ -5,6 +5,7 @@ import sys
 import time
 import torch
 from stable_baselines3 import DQN
+from flappy_env import GAME_VERSION
 from redis_store import (
     clear_run_candidates,
     connect_redis,
@@ -77,8 +78,9 @@ def run_select_best(
     best_max = int(best_meta.get("max_score", 0))
 
     prev_meta = get_latest_meta(client)
-    prev_avg = float(prev_meta.get("avg_score", -1.0)) if prev_meta else -1.0
-    prev_max = int(prev_meta.get("max_score", -1)) if prev_meta else -1
+    same_version = prev_meta is not None and prev_meta.get("game_version") == GAME_VERSION
+    prev_avg = float(prev_meta.get("avg_score", -1.0)) if same_version else -1.0
+    prev_max = int(prev_meta.get("max_score", -1)) if same_version else -1
 
     os.makedirs(model_dir, exist_ok=True)
     dest_paths = [
@@ -89,7 +91,7 @@ def run_select_best(
 
     should_promote = (
         force_promote
-        or prev_meta is None
+        or not same_version
         or (best_avg, best_max) > (prev_avg, prev_max)
     )
 

@@ -120,3 +120,28 @@ func TestGroundCollision(t *testing.T) {
 		t.Fatalf("expected stateGameOver on ground collision, got %v", g.state)
 	}
 }
+
+func TestMovingPipesAfterScore50(t *testing.T) {
+	g := NewGame(rand.New(rand.NewSource(7)), nil)
+	g.state = statePlaying
+	g.score = 49
+	g.pipes = nil
+	g.spawnPipe(300)
+	if g.pipes[0].velY != 0 {
+		t.Fatalf("expected static pipe below score 50, got velY=%v", g.pipes[0].velY)
+	}
+
+	g.score = 50
+	g.pipes = nil
+	g.spawnPipe(300)
+	if g.pipes[0].velY == 0 {
+		t.Fatalf("expected moving pipe at score >= 50, got velY=0")
+	}
+	startGapY := g.pipes[0].gapY
+	g.birdY = startGapY
+	g.birdVel = 0
+	g.Step(false)
+	if g.pipes[0].gapY == startGapY {
+		t.Fatalf("expected moving pipe gapY to change on Step")
+	}
+}

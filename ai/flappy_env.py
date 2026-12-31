@@ -10,6 +10,7 @@ from gymnasium import spaces
 # Keeps optimal flap rate ~11-15% (avoiding 60 Hz ceiling glue) and matches
 # zero-lag browser inference tick synchronization.
 FRAME_SKIP = 4
+GAME_VERSION = "v2-tight-moving50"
 
 # Exact physics constants mirrored from game.go
 SCREEN_WIDTH = 400.0
@@ -26,9 +27,10 @@ FLAP_VELOCITY = -7.6
 MAX_FALL_SPEED = 10.5
 
 PIPE_WIDTH = 64.0
-PIPE_GAP = 148.0
+PIPE_GAP = 104.0
 PIPE_SPEED = 2.6
 PIPE_SPACING = 220.0
+MOVING_PIPE_SCORE_THRESHOLD = 50
 MIN_GAP_Y = PIPE_GAP / 2.0 + 64.0
 MAX_GAP_Y = PLAYABLE_H - PIPE_GAP / 2.0 - 64.0
 
@@ -78,7 +80,11 @@ class FlappyFastEnv(gym.Env):
     def _spawn_pipe(self, x: float, gap_y: float | None = None) -> None:
         if gap_y is None:
             gap_y = MIN_GAP_Y + self._rng.random() * (MAX_GAP_Y - MIN_GAP_Y)
-        self.pipes.append([x, gap_y, False])
+        vel_y = 0.0
+        if self.score >= MOVING_PIPE_SCORE_THRESHOLD:
+            speed = 0.9 + min(0.9, float(self.score - MOVING_PIPE_SCORE_THRESHOLD) * 0.01)
+            vel_y = -speed if self._rng.randint(0, 1) == 0 else speed
+        self.pipes.append([x, gap_y, False, vel_y])
 
     def _obs_tuple(self) -> tuple[float, float, float, float]:
         dx = 1.0
@@ -130,6 +136,14 @@ class FlappyFastEnv(gym.Env):
 
         for p in self.pipes:
             p[0] -= PIPE_SPEED
+            if p[3] != 0.0:
+                p[1] += p[3]
+                if p[1] < MIN_GAP_Y:
+                    p[1] = MIN_GAP_Y
+                    p[3] = -p[3]
+                elif p[1] > MAX_GAP_Y:
+                    p[1] = MAX_GAP_Y
+                    p[3] = -p[3]
             if not p[2] and p[0] + PIPE_WIDTH / 2.0 < BIRD_X:
                 p[2] = True
                 self.score += 1

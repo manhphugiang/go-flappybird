@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from stable_baselines3 import DQN
 from stable_baselines3.common.callbacks import BaseCallback
-from flappy_env import FRAME_SKIP, FlappyFastEnv, FlappyGymEnv
+from flappy_env import FRAME_SKIP, GAME_VERSION, FlappyFastEnv, FlappyGymEnv
 from redis_store import (
     atomic_write_bytes,
     connect_redis,
@@ -285,6 +285,7 @@ def train_worker(args) -> None:
 
         meta = {
             "algo": "dqn",
+            "game_version": GAME_VERSION,
             "frame_skip": args.frame_skip,
             "profile": profile["name"],
             "worker_id": worker_id,

@@ -20,10 +20,11 @@ const (
 	flapVelocity = -7.6
 	maxFallSpeed = 10.5
 
-	pipeWidth   = 64.0
-	pipeGap     = 148.0
-	pipeSpeed   = 2.6
-	pipeSpacing = 220.0
+	pipeWidth                = 64.0
+	pipeGap                  = 104.0
+	pipeSpeed                = 2.6
+	pipeSpacing              = 220.0
+	movingPipeScoreThreshold = 50
 )
 
 type gameState int
@@ -37,6 +38,7 @@ const (
 type pipePair struct {
 	x      float64
 	gapY   float64 // center Y of the gap
+	velY   float64 // vertical speed (active at score >= 50)
 	passed bool
 }
 
@@ -128,9 +130,19 @@ func (g *Game) spawnPipe(x float64) {
 	minGapY := pipeGap/2 + 64
 	maxGapY := playableHeight - pipeGap/2 - 64
 	gapY := minGapY + g.rng.Float64()*(maxGapY-minGapY)
+	velY := 0.0
+	if g.score >= movingPipeScoreThreshold {
+		speed := 0.9 + math.Min(0.9, float64(g.score-movingPipeScoreThreshold)*0.01)
+		if g.rng.Intn(2) == 0 {
+			velY = -speed
+		} else {
+			velY = speed
+		}
+	}
 	g.pipes = append(g.pipes, pipePair{
 		x:    x,
 		gapY: gapY,
+		velY: velY,
 	})
 }
 
@@ -207,9 +219,22 @@ func (g *Game) Step(flap bool) {
 			g.birdVel = 0
 		}
 
-		// Move pipes and spawn new ones.
+		// Move pipes (horizontally + vertically when score >= 50) and spawn new ones.
+		playableHeight := float64(screenHeight - groundHeight)
+		minGapY := pipeGap/2 + 64
+		maxGapY := playableHeight - pipeGap/2 - 64
 		for i := range g.pipes {
 			g.pipes[i].x -= pipeSpeed
+			if g.pipes[i].velY != 0 {
+				g.pipes[i].gapY += g.pipes[i].velY
+				if g.pipes[i].gapY < minGapY {
+					g.pipes[i].gapY = minGapY
+					g.pipes[i].velY = -g.pipes[i].velY
+				} else if g.pipes[i].gapY > maxGapY {
+					g.pipes[i].gapY = maxGapY
+					g.pipes[i].velY = -g.pipes[i].velY
+				}
+			}
 			if !g.pipes[i].passed && g.pipes[i].x+pipeWidth/2 < birdX {
 				g.pipes[i].passed = true
 				g.score++
