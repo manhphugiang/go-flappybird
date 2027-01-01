@@ -37,12 +37,13 @@ type statePayload struct {
 }
 
 var (
-	reqIndex   atomic.Int64
-	reqWasm    atomic.Int64
-	reqOther   atomic.Int64
-	gamesStart atomic.Int64
-	gamesOver  atomic.Int64
-	highScore  atomic.Int64
+	reqIndex      atomic.Int64
+	reqWasm       atomic.Int64
+	reqOther      atomic.Int64
+	gamesStart    atomic.Int64
+	gamesOver     atomic.Int64
+	highScore     atomic.Int64
+	rlTransitions atomic.Int64
 )
 
 type store struct {
@@ -380,6 +381,11 @@ func main() {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
+		if ev.Username == "ai_explorer_bot" {
+			// Explorer actors feed the online RL replay buffer without cluttering the leaderboard.
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		switch ev.Type {
 		case "start":
 			gamesStart.Add(1)
@@ -415,6 +421,32 @@ func main() {
 			return
 		}
 		st.setAIFrame(r.Context(), body)
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("/api/ai-exp", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var batch []json.RawMessage
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&batch); err != nil {
+			http.Error(w, "bad batch", http.StatusBadRequest)
+			return
+		}
+		if len(batch) > 0 {
+			rlTransitions.Add(int64(len(batch)))
+			if st.rdb != nil {
+				vals := make([]any, 0, len(batch))
+				for _, item := range batch {
+					vals = append(vals, string(item))
+				}
+				pipe := st.rdb.Pipeline()
+				pipe.RPush(r.Context(), "flappy:rl:transitions", vals...)
+				pipe.LTrim(r.Context(), "flappy:rl:transitions", -50000, -1)
+				_, _ = pipe.Exec(r.Context())
+			}
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 
@@ -532,6 +564,9 @@ func main() {
 		fmt.Fprintf(w, "# HELP flappy_registered_users Total unique players in Redis.\n")
 		fmt.Fprintf(w, "# TYPE flappy_registered_users gauge\n")
 		fmt.Fprintf(w, "flappy_registered_users %d\n", st.userCount(r.Context()))
+		fmt.Fprintf(w, "# HELP flappy_rl_transitions_ingested_total Live online RL transitions received from Chromium actors.\n")
+		fmt.Fprintf(w, "# TYPE flappy_rl_transitions_ingested_total counter\n")
+		fmt.Fprintf(w, "flappy_rl_transitions_ingested_total %d\n", rlTransitions.Load())
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

@@ -44,7 +44,7 @@ def export_mlp_weights(model, algo: str) -> list[dict] | None:
 
 
 class ModelLoader:
-    """Hot-reloads the champion DQN weights directly from Redis (no PVC required)."""
+    """Hot-reloads the live DQN weights directly from Redis (no PVC required)."""
 
     def __init__(self, redis_url: str):
         self.redis_url = redis_url
@@ -70,11 +70,10 @@ class ModelLoader:
         if client is None:
             return False
         try:
-            # Fast path: pre-exported compact JSON weights
             raw_weights = client.get(LATEST_WEIGHTS_KEY)
             if raw_weights:
                 payload = json.loads(raw_weights.decode("utf-8") if isinstance(raw_weights, bytes) else str(raw_weights))
-                vkey = ("weights", payload.get("promoted_at"), payload.get("run_id"))
+                vkey = ("weights", payload.get("promoted_at"), payload.get("run_id"), payload.get("updates"))
                 if vkey != self.version_key and payload.get("layers"):
                     self.weights = payload["layers"]
                     self.frame_skip = int(payload.get("frame_skip", FRAME_SKIP))
@@ -82,13 +81,12 @@ class ModelLoader:
                     self.max_score = int(payload.get("max_score", 0))
                     self.version_key = vkey
                     print(
-                        f"Loaded Redis DQN weights (layers={len(self.weights)}, frame_skip={self.frame_skip}, "
-                        f"avg={self.avg_score:.2f}, max={self.max_score})"
+                        f"Loaded live DQN weights (layers={len(self.weights)}, frame_skip={self.frame_skip}, "
+                        f"updates={payload.get('updates', 0)}, avg={self.avg_score:.2f})"
                     )
                     return True
                 return False
 
-            # Fallback: extract directly from champion model zip in Redis
             meta = get_latest_meta(client)
             if meta is not None:
                 vkey = ("model", meta.get("promoted_at"), meta.get("run_id"))
@@ -125,20 +123,70 @@ def fetch_wasm_version(target_url: str) -> str | None:
         return None
 
 
-INSTALL_BOT_AND_STREAM_JS = """
-() => {
+INSTALL_ONLINE_ACTOR_JS = """
+(cfg) => {
   window.__botModel = null;
-  window.__botFrameSkip = 4;
+  window.__botFrameSkip = cfg.frameSkip || 4;
   window.__botAvgScore = 0;
+  window.__botEpsilon = Number(cfg.epsilon || 0);
+  window.__botAdaptiveEps = Boolean(cfg.adaptiveEps);
+  window.__botWasmVer = cfg.wasmVer || "unknown";
+  window.__botActorId = cfg.actorId || "actor";
+  window.__botStreamLive = Boolean(cfg.streamLive);
+
   window.__botPlayTicks = 0;
   window.__botDeadTicks = 0;
+  window.__botRecentScores = [];
+
+  // Online RL transition state: tracks (s, a) -> (r, s', done) directly from live WASM gameplay!
+  let prevObs = null;
+  let prevAction = 0;
+  let prevScore = 0;
+  let hitCeilingInWindow = false;
+  let pendingExp = [];
 
   window.setFlappyBotModel = (layers, frameSkip, avgScore) => {
     window.__botModel = layers;
     window.__botFrameSkip = Math.max(1, frameSkip || 4);
     window.__botAvgScore = avgScore || 0;
-    window.__botPlayTicks = 0;
   };
+
+  function computeOnlineReward(nextObs, scoreDelta, hitCeiling, done) {
+    if (done) return -5.0;
+    const gapAlign = 1.0 - Math.min(1.0, Math.abs(nextObs[3]) * 3.0);
+    let r = 0.10 + 0.15 * gapAlign;
+    if (hitCeiling) r -= 0.20;
+    if (scoreDelta > 0) r += 5.0 * scoreDelta;
+    return Math.round(r * 10000) / 10000;
+  }
+
+  function pushTransition(obs, act, rew, nextObs, done, epScore) {
+    pendingExp.push({
+      s: obs,
+      a: act,
+      r: rew,
+      ns: nextObs,
+      d: done ? 1 : 0,
+      sc: epScore,
+      v: window.__botWasmVer,
+      id: window.__botActorId,
+    });
+    if (pendingExp.length >= 256) {
+      pendingExp = pendingExp.slice(-128);
+    }
+  }
+
+  // Flush live experience batch to flappy-bird /api/ai-exp once per second
+  setInterval(() => {
+    if (pendingExp.length === 0) return;
+    const batch = pendingExp;
+    pendingExp = [];
+    fetch('/api/ai-exp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(batch),
+    }).catch(() => {});
+  }, 1000);
 
   function dqnForward(obs, layers) {
     let x = obs;
@@ -160,14 +208,35 @@ INSTALL_BOT_AND_STREAM_JS = """
     return x[1] > x[0];
   }
 
+  function effectiveEpsilon() {
+    let eps = window.__botEpsilon;
+    if (window.__botAdaptiveEps && window.__botRecentScores.length >= 3) {
+      const avg = window.__botRecentScores.reduce((a, b) => a + b, 0) / window.__botRecentScores.length;
+      if (avg < 10) eps = Math.max(eps, 0.08);
+      else if (avg < 30) eps = Math.max(eps, 0.03);
+    }
+    return eps;
+  }
+
   // Called synchronously inside Go WASM Game.Update() BEFORE g.Step() -> 0ms lag!
   window.flappyBotDecide = (obs, state, score, tick) => {
+    const curObs = [obs[0], obs[1], obs[2], obs[3]];
+
     if (state === 0) {
+      prevObs = null;
       window.__botPlayTicks = 0;
       window.__botDeadTicks = 0;
       return true;
     }
+
     if (state === 2) {
+      if (prevObs !== null) {
+        const rew = computeOnlineReward(curObs, 0, hitCeilingInWindow, true);
+        pushTransition(prevObs, prevAction, rew, curObs, true, score);
+        prevObs = null;
+        window.__botRecentScores.push(score);
+        if (window.__botRecentScores.length > 8) window.__botRecentScores.shift();
+      }
       window.__botPlayTicks = 0;
       window.__botDeadTicks++;
       if (window.__botDeadTicks > 25) {
@@ -176,44 +245,69 @@ INSTALL_BOT_AND_STREAM_JS = """
       }
       return false;
     }
+
+    // state === 1 (statePlaying)
     window.__botDeadTicks = 0;
+    if (curObs[0] <= 0.032) {
+      hitCeilingInWindow = true;
+    }
     const t = window.__botPlayTicks;
     window.__botPlayTicks = t + 1;
     if (t % window.__botFrameSkip !== 0) {
       return false;
     }
-    if (window.__botModel && window.__botModel.length > 0) {
-      return dqnForward(obs, window.__botModel);
+
+    // Close previous frame_skip transition now that we observed the resulting state
+    if (prevObs !== null) {
+      const rew = computeOnlineReward(curObs, Math.max(0, score - prevScore), hitCeilingInWindow, false);
+      pushTransition(prevObs, prevAction, rew, curObs, false, score);
     }
-    return obs[3] < -0.02;
-  };
+    hitCeilingInWindow = false;
 
-  // Native WebSocket broadcaster: sends 200-byte vector frames straight to flappy-bird /api/ai-ws
-  let ws = null;
-  function connectWS() {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${proto}//${location.host}/api/ai-ws`);
-    ws.onclose = () => { setTimeout(connectWS, 1000); };
-    ws.onerror = () => { try { ws.close(); } catch (e) {} };
-  }
-  connectWS();
-
-  window.flappyOnFrame = (frameJson) => {
-    if (!ws || ws.readyState !== 1) return;
-    if (ws.bufferedAmount > 16384) return;
-    if (window.__botAvgScore > 0 && frameJson.endsWith('}')) {
-      ws.send(frameJson.slice(0, -1) + ',"avg":' + window.__botAvgScore.toFixed(1) + '}');
+    const eps = effectiveEpsilon();
+    let doFlap = false;
+    if (eps > 0 && Math.random() < eps) {
+      // Biased random exploration (~20% flap matches hover rate and avoids ceiling-gluing)
+      doFlap = Math.random() < 0.22;
+    } else if (window.__botModel && window.__botModel.length > 0) {
+      doFlap = dqnForward(curObs, window.__botModel);
     } else {
-      ws.send(frameJson);
+      doFlap = curObs[3] < -0.02;
     }
+
+    prevObs = curObs;
+    prevAction = doFlap ? 1 : 0;
+    prevScore = score;
+    return doFlap;
   };
+
+  if (window.__botStreamLive) {
+    let ws = null;
+    function connectWS() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/api/ai-ws`);
+      ws.onclose = () => { setTimeout(connectWS, 1000); };
+      ws.onerror = () => { try { ws.close(); } catch (e) {} };
+    }
+    connectWS();
+
+    window.flappyOnFrame = (frameJson) => {
+      if (!ws || ws.readyState !== 1) return;
+      if (ws.bufferedAmount > 16384) return;
+      if (window.__botAvgScore > 0 && frameJson.endsWith('}')) {
+        ws.send(frameJson.slice(0, -1) + ',"avg":' + window.__botAvgScore.toFixed(1) + '}');
+      } else {
+        ws.send(frameJson);
+      }
+    };
+  }
 }
 """
 
 
-def boot_game_session(page, target_url: str, username: str, loader: ModelLoader):
+def boot_game_session(page, target_url: str, username: str, loader: ModelLoader, actor_cfg: dict):
     page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
-    page.evaluate(INSTALL_BOT_AND_STREAM_JS)
+    page.evaluate(INSTALL_ONLINE_ACTOR_JS, actor_cfg)
     if loader.weights:
         page.evaluate(
             "([w, fs, avg]) => window.setFlappyBotModel(w, fs, avg)",
@@ -222,7 +316,10 @@ def boot_game_session(page, target_url: str, username: str, loader: ModelLoader)
     page.fill("#username-input", username)
     page.click("#login-box button[type='submit']")
     page.wait_for_function("() => window.flappyState !== undefined", timeout=60000)
-    print(f"Chromium user logged in as {username} -> WASM loaded with synchronous DQN + 60Hz WS stream!")
+    print(
+        f"Chromium actor '{actor_cfg['actorId']}' logged in as {username} "
+        f"(eps={actor_cfg['epsilon']}, adaptive={actor_cfg['adaptiveEps']}, stream={actor_cfg['streamLive']})"
+    )
 
 
 def main():
@@ -231,14 +328,26 @@ def main():
 
     target_url = os.environ.get("TARGET_URL", "http://flappy-bird.flappy-bird.svc.cluster.local/")
     username = os.environ.get("BOT_USERNAME", "ai_ppo_bot")
+    actor_id = os.environ.get("ACTOR_ID", os.environ.get("HOSTNAME", username))
+    epsilon = float(os.environ.get("EPSILON", "0.0"))
+    adaptive_eps = os.environ.get("ADAPTIVE_EPSILON", "true").lower() in ("1", "true", "yes")
+    stream_live = os.environ.get("ENABLE_STREAM", "true").lower() in ("1", "true", "yes")
     redis_url = get_redis_url()
 
     loader = ModelLoader(redis_url)
     loader.refresh()
-    wasm_ver = fetch_wasm_version(target_url)
+    wasm_ver = fetch_wasm_version(target_url) or "unknown"
+    actor_cfg = {
+        "frameSkip": loader.frame_skip,
+        "epsilon": epsilon,
+        "adaptiveEps": adaptive_eps,
+        "wasmVer": wasm_ver,
+        "actorId": actor_id,
+        "streamLive": stream_live,
+    }
     print(
-        f"Starting real Chromium AI user -> {target_url} as {username} "
-        f"(weights_loaded={loader.weights is not None}, frame_skip={loader.frame_skip}, wasm_ver={wasm_ver})"
+        f"Starting Online RL Chromium actor -> {target_url} as {username} "
+        f"(weights_loaded={loader.weights is not None}, eps={epsilon}, wasm_ver={wasm_ver})"
     )
 
     with sync_playwright() as p:
@@ -253,7 +362,7 @@ def main():
             ],
         )
         page = browser.new_page(viewport={"width": 440, "height": 640})
-        boot_game_session(page, target_url, username, loader)
+        boot_game_session(page, target_url, username, loader, actor_cfg)
 
         last_model_check = time.time()
         last_wasm_check = time.time()
@@ -262,26 +371,26 @@ def main():
 
         while True:
             now = time.time()
-            if now - last_model_check >= 15.0:
+            if now - last_model_check >= 10.0:
                 last_model_check = now
                 if loader.refresh() and loader.weights:
                     page.evaluate(
                         "([w, fs, avg]) => window.setFlappyBotModel(w, fs, avg)",
                         [loader.weights, loader.frame_skip, loader.avg_score],
                     )
-                    print("Hot-pushed updated DQN weights into live Chromium session!")
+                    print("Hot-pushed live online-learner DQN weights into Chromium!")
 
-            if now - last_wasm_check >= 30.0:
+            if now - last_wasm_check >= 25.0:
                 last_wasm_check = now
                 new_ver = fetch_wasm_version(target_url)
-                if new_ver and wasm_ver and new_ver != wasm_ver:
+                if new_ver and new_ver != wasm_ver:
                     print(f"Detected updated flappy.wasm ({wasm_ver} -> {new_ver}); reloading Chromium!")
                     wasm_ver = new_ver
-                    boot_game_session(page, target_url, username, loader)
+                    actor_cfg["wasmVer"] = wasm_ver
+                    boot_game_session(page, target_url, username, loader, actor_cfg)
                     last_score = -1
+                    best_live_score = 0
                     continue
-                elif new_ver and not wasm_ver:
-                    wasm_ver = new_ver
 
             try:
                 st = page.evaluate("() => window.flappyState")
@@ -289,14 +398,14 @@ def main():
                 if score != last_score:
                     if score > best_live_score:
                         best_live_score = score
-                        if score == 1 or score % 25 == 0 or score <= 5:
+                        if score <= 5 or score % 25 == 0:
                             print(f"[{username}] new live Chromium best score={best_live_score}!")
                     elif score > 0 and score % 50 == 0:
                         print(f"[{username}] live Chromium score={score}")
                     last_score = score
             except Exception as exc:
                 print(f"Page eval error ({exc}); reloading Chromium session...")
-                boot_game_session(page, target_url, username, loader)
+                boot_game_session(page, target_url, username, loader, actor_cfg)
 
             time.sleep(1.0)
 
