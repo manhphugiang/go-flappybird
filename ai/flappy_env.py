@@ -11,7 +11,7 @@ from gymnasium import spaces
 # zero-lag browser inference tick synchronization.
 FRAME_SKIP = 3
 OBS_DIM = 5
-GAME_VERSION = "v3-tight104-snappy-moving50"
+GAME_VERSION = "v4-moving0-wide260-tight104"
 
 # Exact physics constants mirrored from game.go
 SCREEN_WIDTH = 400.0
@@ -30,8 +30,8 @@ MAX_FALL_SPEED = 10.5
 PIPE_WIDTH = 64.0
 PIPE_GAP = 104.0
 PIPE_SPEED = 2.6
-PIPE_SPACING = 220.0
-MOVING_PIPE_SCORE_THRESHOLD = 50
+PIPE_SPACING = 260.0
+MOVING_PIPE_SCORE_THRESHOLD = 0
 MIN_GAP_Y = PIPE_GAP / 2.0 + 64.0
 MAX_GAP_Y = PLAYABLE_H - PIPE_GAP / 2.0 - 64.0
 
@@ -83,7 +83,7 @@ class FlappyFastEnv(gym.Env):
             gap_y = MIN_GAP_Y + self._rng.random() * (MAX_GAP_Y - MIN_GAP_Y)
         vel_y = 0.0
         if self.score >= MOVING_PIPE_SCORE_THRESHOLD:
-            speed = 0.9 + min(0.9, float(self.score - MOVING_PIPE_SCORE_THRESHOLD) * 0.01)
+            speed = 0.9 + min(0.9, float(self.score - MOVING_PIPE_SCORE_THRESHOLD) * 0.006)
             vel_y = -speed if self._rng.randint(0, 1) == 0 else speed
         self.pipes.append([x, gap_y, False, vel_y])
 

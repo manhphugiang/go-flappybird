@@ -23,8 +23,8 @@ const (
 	pipeWidth                = 64.0
 	pipeGap                  = 104.0
 	pipeSpeed                = 2.6
-	pipeSpacing              = 220.0
-	movingPipeScoreThreshold = 50
+	pipeSpacing              = 260.0
+	movingPipeScoreThreshold = 0
 )
 
 type gameState int
@@ -132,7 +132,7 @@ func (g *Game) spawnPipe(x float64) {
 	gapY := minGapY + g.rng.Float64()*(maxGapY-minGapY)
 	velY := 0.0
 	if g.score >= movingPipeScoreThreshold {
-		speed := 0.9 + math.Min(0.9, float64(g.score-movingPipeScoreThreshold)*0.01)
+		speed := 0.9 + math.Min(0.9, float64(g.score-movingPipeScoreThreshold)*0.006)
 		if g.rng.Intn(2) == 0 {
 			velY = -speed
 		} else {
