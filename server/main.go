@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -278,6 +281,7 @@ func main() {
 	}
 
 	st := newStore()
+	wasmETag := computeFileETag(filepath.Join(staticDir, "flappy.wasm"))
 	fs := http.FileServer(http.Dir(staticDir))
 	mux := http.NewServeMux()
 
@@ -570,12 +574,28 @@ func main() {
 			reqIndex.Add(1)
 		case "/flappy.wasm":
 			reqWasm.Add(1)
+			if wasmETag != "" {
+				w.Header().Set("ETag", wasmETag)
+			}
 		default:
 			reqOther.Add(1)
 		}
 		fs.ServeHTTP(w, r)
 	})
 
-	log.Printf("Flappy Bird server listening on :%s (static=%s)", port, staticDir)
+	log.Printf("Flappy Bird server listening on :%s (static=%s, wasm_etag=%s)", port, staticDir, wasmETag)
 	log.Fatal(http.ListenAndServe(":"+port, mux))
+}
+
+func computeFileETag(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("\"%s\"", hex.EncodeToString(h.Sum(nil))[:16])
 }

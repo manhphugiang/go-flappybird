@@ -3,6 +3,9 @@ name: Build and Push Multi-Arch Container
 on:
   push:
     branches: ["main"]
+    paths-ignore:
+      - "ai/**"
+      - "Dockerfile.ai"
   workflow_dispatch:
 
 permissions:

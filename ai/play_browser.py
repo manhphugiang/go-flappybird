@@ -121,12 +121,16 @@ class ModelLoader:
 
 
 def fetch_wasm_version(target_url: str) -> str | None:
-    """Check /flappy.wasm metadata so Chromium auto-reloads whenever the game pods update."""
+    """Check /flappy.wasm content ETag (or size fallback) so identical rebuilds never ping-pong."""
     url = target_url.rstrip("/") + "/flappy.wasm"
     try:
         req = urllib.request.Request(url, method="HEAD")
         with urllib.request.urlopen(req, timeout=3.0) as resp:
-            return f"{resp.headers.get('Content-Length')}:{resp.headers.get('Last-Modified')}:{resp.headers.get('ETag')}"
+            cl = resp.headers.get("Content-Length") or "0"
+            etag = (resp.headers.get("ETag") or "").strip().strip('"')
+            if etag:
+                return f"{cl}:{etag}"
+            return f"len:{cl}"
     except Exception:
         return None
 
