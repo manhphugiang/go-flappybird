@@ -381,11 +381,6 @@ func main() {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if ev.Username == "ai_explorer_bot" {
-			// Explorer actors feed the online RL replay buffer without cluttering the leaderboard.
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
 		switch ev.Type {
 		case "start":
 			gamesStart.Add(1)

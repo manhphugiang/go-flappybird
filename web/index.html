@@ -144,7 +144,7 @@
 </head>
 <body>
   <div id="loading">Loading Flappy Bird WASM...</div>
-  <div id="spectate-banner">SPECTATING ai_ppo_bot LIVE · 60 FPS</div>
+  <div id="spectate-banner">SPECTATING ai_dqn_bot LIVE · 60 FPS</div>
 
   <div id="login-overlay">
     <form id="login-box">
@@ -173,7 +173,7 @@
         <strong id="total-users">0</strong>
       </div>
       <div style="margin-top:8px;">
-        <button id="spectate-btn" style="width:100%;">Watch ai_ppo_bot Live (60 FPS)</button>
+        <button id="spectate-btn" style="width:100%;">Watch ai_dqn_bot Live (60 FPS)</button>
       </div>
     </div>
 
@@ -214,7 +214,7 @@
       if (spectating) {
         window.flappySpectateMode = true;
         spectateBanner.style.display = "block";
-        spectateBanner.textContent = "SPECTATING ai_ppo_bot LIVE · CONNECTING...";
+        spectateBanner.textContent = "SPECTATING ai_dqn_bot LIVE · CONNECTING...";
         spectateBtn.textContent = "Back to My Game";
         rxCount = 0;
         liveES = new EventSource("/api/ai-live");
@@ -228,7 +228,7 @@
         });
         fpsTimer = setInterval(() => {
           const avgStr = lastAvg ? ` · DQN EVAL AVG ${lastAvg}` : "";
-          spectateBanner.textContent = `SPECTATING ai_ppo_bot LIVE · ${rxCount} FPS${avgStr}`;
+          spectateBanner.textContent = `SPECTATING ai_dqn_bot LIVE · ${rxCount} FPS${avgStr}`;
           rxCount = 0;
         }, 1000);
       } else {
@@ -238,7 +238,7 @@
         if (liveES) { liveES.close(); liveES = null; }
         if (fpsTimer) { clearInterval(fpsTimer); fpsTimer = null; }
         spectateBanner.style.display = "none";
-        spectateBtn.textContent = "Watch ai_ppo_bot Live (60 FPS)";
+        spectateBtn.textContent = "Watch ai_dqn_bot Live (60 FPS)";
       }
     });
 

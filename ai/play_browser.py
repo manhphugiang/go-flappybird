@@ -327,7 +327,7 @@ def main():
         sys.stdout.reconfigure(line_buffering=True)
 
     target_url = os.environ.get("TARGET_URL", "http://flappy-bird.flappy-bird.svc.cluster.local/")
-    username = os.environ.get("BOT_USERNAME", "ai_ppo_bot")
+    username = os.environ.get("BOT_USERNAME", "ai_dqn_bot")
     actor_id = os.environ.get("ACTOR_ID", os.environ.get("HOSTNAME", username))
     epsilon = float(os.environ.get("EPSILON", "0.0"))
     adaptive_eps = os.environ.get("ADAPTIVE_EPSILON", "true").lower() in ("1", "true", "yes")

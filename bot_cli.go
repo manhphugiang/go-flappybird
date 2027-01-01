@@ -165,7 +165,7 @@ func round2(v float64) float64 {
 func main() {
 	username := strings.TrimSpace(os.Getenv("BOT_USERNAME"))
 	if username == "" {
-		username = "ai_ppo_bot"
+		username = "ai_dqn_bot"
 	}
 	redisAddr := parseRedisAddr()
 	rdb := redis.NewClient(&redis.Options{
