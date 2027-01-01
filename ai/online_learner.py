@@ -168,15 +168,19 @@ class OnlineLearner:
         self.ema_loss = 0.0
 
         self.recent_scores: deque[int] = deque(maxlen=25)
-        self.greedy_scores: deque[int] = deque(maxlen=8)
+        self.greedy_episodes: deque[tuple[int, int]] = deque(maxlen=12)
         self.best_live_score = 0
 
-        # Live Champion Rollback Ratchet (pure online RL, zero simulator)
+        # Live Champion Rollback Ratchet (version-matched, trimmed-mean, cooldown-guarded)
+        self.published_snapshots: dict[int, dict] = {}
         self.best_champion_avg = 0.0
         self.best_champion_sd: dict | None = None
         self.rollbacks_total = 0
         self.greedy_eps_since_rollback = 0
+        self.updates_at_last_rollback = 0
+        self.rollback_cooldown_updates = 1500
         self.champion_dirty = False
+        self.force_publish = False
 
     def _set_lr(self, new_lr: float) -> None:
         self.current_lr = float(new_lr)
@@ -201,8 +205,8 @@ class OnlineLearner:
                 self.best_champion_avg = float(payload.get("champion_avg", 0.0))
                 self.best_champion_sd = copy.deepcopy(self.q_net.state_dict())
                 self.current_wasm_ver = payload.get("wasm_ver")
-                if self.best_champion_avg >= 25.0:
-                    self._set_lr(min(self.current_lr, 1.0e-4))
+                if self.best_champion_avg >= 30.0:
+                    self._set_lr(min(self.current_lr, 1.2e-4))
                 print(
                     f"Warm-started Dueling Double-DQN from Redis champion state "
                     f"(champ_avg={self.best_champion_avg:.2f}, lr={self.current_lr:.1e}, "
@@ -213,38 +217,66 @@ class OnlineLearner:
             print(f"Warm-start skipped ({exc})")
         return False
 
-    def _update_champion_ratchet(self, ep_score: int) -> None:
-        self.greedy_scores.append(ep_score)
+    def _trimmed_greedy_avg(self) -> float:
+        if not self.greedy_episodes:
+            return 0.0
+        scores = sorted(sc for sc, _ in self.greedy_episodes)
+        if len(scores) >= 4:
+            scores = scores[:-1]  # drop single top outlier so 1 lucky run cannot fake a champion
+        return sum(scores) / len(scores)
+
+    def _update_champion_ratchet(self, ep_score: int, weight_ver: int) -> None:
+        self.greedy_episodes.append((ep_score, weight_ver))
         self.greedy_eps_since_rollback += 1
-        if len(self.greedy_scores) < 6:
+        if len(self.greedy_episodes) < 10:
             return
 
-        ga = sum(self.greedy_scores) / len(self.greedy_scores)
+        ga = self._trimmed_greedy_avg()
         if ga > self.best_champion_avg:
-            self.best_champion_avg = ga
-            self.best_champion_sd = copy.deepcopy(self.q_net.state_dict())
-            self.champion_dirty = True
-            if ga >= 25.0 and self.current_lr > 1.0e-4:
-                self._set_lr(1.0e-4)
-                print(
-                    f"[online-dqn] New greedy champion avg={ga:.2f} >= 25; "
-                    f"stepping lr down to {self.current_lr:.1e} for stability"
-                )
+            # Snapshot the EXACT published weight version that earned this score (zero async lag!)
+            counts: dict[int, int] = {}
+            for _, wv in self.greedy_episodes:
+                if wv in self.published_snapshots:
+                    counts[wv] = counts.get(wv, 0) + 1
+            snap = None
+            if counts:
+                best_wv = max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                snap = self.published_snapshots[best_wv]
+            elif weight_ver in self.published_snapshots:
+                snap = self.published_snapshots[weight_ver]
+            elif not self.published_snapshots:
+                snap = self.q_net.state_dict()
+            if snap is not None:
+                self.best_champion_avg = ga
+                self.best_champion_sd = copy.deepcopy(snap)
+                self.champion_dirty = True
+                if ga >= 30.0 and self.current_lr > 1.2e-4:
+                    self._set_lr(1.2e-4)
+                    print(
+                        f"[online-dqn] New trimmed greedy champion avg={ga:.2f} >= 30; "
+                        f"stepping lr down to {self.current_lr:.1e} for stability"
+                    )
         elif (
             self.best_champion_sd is not None
-            and self.best_champion_avg >= 12.0
-            and self.greedy_eps_since_rollback >= 8
+            and self.best_champion_avg >= 18.0
+            and self.greedy_eps_since_rollback >= 12
+            and (self.updates_total - self.updates_at_last_rollback) >= self.rollback_cooldown_updates
             and ga < 0.45 * self.best_champion_avg
         ):
             self.q_net.load_state_dict(copy.deepcopy(self.best_champion_sd))
             self.target_net.load_state_dict(copy.deepcopy(self.best_champion_sd))
-            self._set_lr(max(5.0e-5, self.current_lr * 0.75))
-            self.greedy_scores.clear()
+            old_champ = self.best_champion_avg
+            self.best_champion_avg *= 0.85  # threshold decay prevents infinite rollback loops
+            self._set_lr(max(8.0e-5, self.current_lr * 0.80))
+            self.greedy_episodes.clear()
             self.greedy_eps_since_rollback = 0
+            self.updates_at_last_rollback = self.updates_total
             self.rollbacks_total += 1
+            self.force_publish = True
             print(
-                f"[online-dqn] ROLLBACK #{self.rollbacks_total}: greedy avg dipped to {ga:.2f} "
-                f"(<45% of champion {self.best_champion_avg:.2f}); restored champion & lr={self.current_lr:.1e}"
+                f"[online-dqn] ROLLBACK #{self.rollbacks_total}: trimmed greedy avg dipped to {ga:.2f} "
+                f"(<45% of champion {old_champ:.2f}); restored exact champion "
+                f"(new thresh={self.best_champion_avg:.2f}, lr={self.current_lr:.1e})"
             )
 
     def ingest_transition(self, item: dict) -> bool:
@@ -272,9 +304,11 @@ class OnlineLearner:
                 self.pending_ver_count = 0
                 self.buffer.clear()
                 self.recent_scores.clear()
-                self.greedy_scores.clear()
+                self.greedy_episodes.clear()
+                self.published_snapshots.clear()
                 self.best_champion_avg = 0.0
                 self.best_champion_sd = None
+                self.updates_at_last_rollback = self.updates_total
                 self._set_lr(self.base_lr)
             else:
                 return False
@@ -289,7 +323,7 @@ class OnlineLearner:
             if ep_score > self.best_live_score:
                 self.best_live_score = ep_score
             if int(item.get("g", 0)) == 1:
-                self._update_champion_ratchet(ep_score)
+                self._update_champion_ratchet(ep_score, int(item.get("wv", 0)))
         return True
 
     def train_step(self) -> float | None:
@@ -325,19 +359,24 @@ class OnlineLearner:
         return sum(self.recent_scores) / len(self.recent_scores)
 
     def greedy_avg_score(self) -> float:
-        if not self.greedy_scores:
-            return 0.0
-        return sum(self.greedy_scores) / len(self.greedy_scores)
+        return self._trimmed_greedy_avg()
 
     def max_weight_abs(self) -> float:
         return max(float(p.detach().abs().max().item()) for p in self.q_net.parameters())
 
     def publish_weights(self, client) -> None:
-        display_avg = self.greedy_avg_score() if self.greedy_scores else self.live_avg_score()
+        self.weights_published += 1
+        wver = self.weights_published
+        self.published_snapshots[wver] = copy.deepcopy(self.q_net.state_dict())
+        for old_k in [k for k in self.published_snapshots if k < wver - 6]:
+            del self.published_snapshots[old_k]
+
+        display_avg = self.greedy_avg_score() if self.greedy_episodes else self.live_avg_score()
         payload = {
             "mode": "online_dueling_dqn",
             "obs_dim": self.obs_dim,
             "frame_skip": self.frame_skip,
+            "weight_ver": wver,
             "avg_score": round(display_avg, 2),
             "champ_avg": round(self.best_champion_avg, 2),
             "max_score": self.best_live_score,
@@ -363,7 +402,7 @@ class OnlineLearner:
             }
             client.set(CHAMPION_STATE_KEY, json.dumps(champ_payload))
             self.champion_dirty = False
-        self.weights_published += 1
+        self.force_publish = False
 
 
 def start_metrics_server(learner: OnlineLearner, port: int) -> HTTPServer:
@@ -498,7 +537,7 @@ def main() -> None:
                         updates_since_publish += 1
 
             now = time.time()
-            if updates_since_publish >= 20 and (now - last_publish) >= publish_every:
+            if learner.force_publish or (updates_since_publish >= 20 and (now - last_publish) >= publish_every):
                 learner.publish_weights(client)
                 print(
                     f"[online-dqn] Published live weights #{learner.weights_published}: "

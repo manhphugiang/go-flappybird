@@ -55,6 +55,7 @@ class ModelLoader:
         self.avg_score = 0.0
         self.max_score = 0
         self.updates = 0
+        self.weight_ver = 0
         self.version_key = None
         self.client = None
 
@@ -85,9 +86,10 @@ class ModelLoader:
                     self.avg_score = float(payload.get("avg_score", 0.0))
                     self.max_score = int(payload.get("max_score", 0))
                     self.updates = int(payload.get("updates", 0))
+                    self.weight_ver = int(payload.get("weight_ver", 0))
                     self.version_key = vkey
                     print(
-                        f"Loaded live Dueling DQN weights (obs_dim={obs_dim}, frame_skip={self.frame_skip}, "
+                        f"Loaded live Dueling DQN weights v{self.weight_ver} (obs_dim={obs_dim}, frame_skip={self.frame_skip}, "
                         f"updates={self.updates}, avg={self.avg_score:.2f}, champ={payload.get('champ_avg', 0):.2f})"
                     )
                     return True
@@ -135,6 +137,7 @@ INSTALL_ONLINE_ACTOR_JS = """
   window.__botFrameSkip = cfg.frameSkip || 3;
   window.__botAvgScore = 0;
   window.__botModelUpdates = 0;
+  window.__botWeightVer = 0;
   window.__botEpsilon = Number(cfg.epsilon || 0);
   window.__botAdaptiveEps = Boolean(cfg.adaptiveEps);
   window.__botFlapExploreProb = Number(cfg.flapExploreProb || 0.16);
@@ -154,11 +157,12 @@ INSTALL_ONLINE_ACTOR_JS = """
   let hitCeilingInWindow = false;
   let pendingExp = [];
 
-  window.setFlappyBotModel = (layers, frameSkip, avgScore, updates) => {
+  window.setFlappyBotModel = (layers, frameSkip, avgScore, updates, weightVer) => {
     window.__botModel = layers;
     window.__botFrameSkip = Math.max(1, frameSkip || 3);
     window.__botAvgScore = avgScore || 0;
     window.__botModelUpdates = updates || 0;
+    window.__botWeightVer = weightVer || 0;
   };
 
   function computeOnlineReward(nextObs, scoreDelta, hitCeiling, done) {
@@ -179,6 +183,7 @@ INSTALL_ONLINE_ACTOR_JS = """
       d: done ? 1 : 0,
       sc: epScore,
       g: window.__botIsGreedy,
+      wv: window.__botWeightVer,
       v: window.__botWasmVer,
       id: window.__botActorId,
     });
@@ -328,8 +333,8 @@ def boot_game_session(page, target_url: str, username: str, loader: ModelLoader,
     page.evaluate(INSTALL_ONLINE_ACTOR_JS, actor_cfg)
     if loader.weights:
         page.evaluate(
-            "([w, fs, avg, upd]) => window.setFlappyBotModel(w, fs, avg, upd)",
-            [loader.weights, loader.frame_skip, loader.avg_score, loader.updates],
+            "([w, fs, avg, upd, wv]) => window.setFlappyBotModel(w, fs, avg, upd, wv)",
+            [loader.weights, loader.frame_skip, loader.avg_score, loader.updates, loader.weight_ver],
         )
     # On /flappy.wasm hot-reload, localStorage may already have flappy_user saved so login overlay is hidden.
     if page.locator("#login-overlay").is_visible():
@@ -399,8 +404,8 @@ def main():
                 last_model_check = now
                 if loader.refresh() and loader.weights:
                     page.evaluate(
-                        "([w, fs, avg, upd]) => window.setFlappyBotModel(w, fs, avg, upd)",
-                        [loader.weights, loader.frame_skip, loader.avg_score, loader.updates],
+                        "([w, fs, avg, upd, wv]) => window.setFlappyBotModel(w, fs, avg, upd, wv)",
+                        [loader.weights, loader.frame_skip, loader.avg_score, loader.updates, loader.weight_ver],
                     )
                     print("Hot-pushed live online-learner DQN weights into Chromium!")
 
