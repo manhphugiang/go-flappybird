@@ -29,9 +29,13 @@ const (
 )
 
 type mlpLayer struct {
-	W    [][]float64 `json:"w"`
-	B    []float64   `json:"b"`
-	ReLU bool        `json:"relu"`
+	W     [][]float64 `json:"w"`
+	B     []float64   `json:"b"`
+	LnW   []float64   `json:"ln_w,omitempty"`
+	LnB   []float64   `json:"ln_b,omitempty"`
+	ReLU  bool        `json:"relu,omitempty"`
+	Act   string      `json:"act,omitempty"`
+	Slope float64     `json:"slope,omitempty"`
 }
 
 type dqnWeights struct {
@@ -52,17 +56,48 @@ func (m *dqnWeights) decide(obs [5]float64) bool {
 		return obs[3] < -0.02
 	}
 	for _, layer := range m.Layers {
-		out := make([]float64, len(layer.B))
+		n := len(layer.B)
+		out := make([]float64, n)
 		for i, b := range layer.B {
 			sum := b
 			row := layer.W[i]
 			for j, w := range row {
 				sum += w * x[j]
 			}
-			if layer.ReLU && sum < 0 {
-				sum = 0
-			}
 			out[i] = sum
+		}
+		if len(layer.LnW) == n && len(layer.LnB) == n {
+			var mean float64
+			for _, v := range out {
+				mean += v
+			}
+			mean /= float64(n)
+			var vr float64
+			for _, v := range out {
+				d := v - mean
+				vr += d * d
+			}
+			invStd := 1.0 / math.Sqrt(vr/float64(n)+1e-5)
+			for i := range out {
+				out[i] = layer.LnW[i]*((out[i]-mean)*invStd) + layer.LnB[i]
+			}
+		}
+		if layer.Act == "leaky_relu" {
+			slope := layer.Slope
+			if slope == 0 {
+				slope = 0.01
+			}
+			for i := range out {
+				if out[i] < 0 {
+					out[i] *= slope
+				}
+			}
+		} else if layer.ReLU || layer.Act == "relu" {
+			for i := range out {
+				if out[i] < 0 {
+					out[i] = 0
+				}
+			}
 		}
 		x = out
 	}

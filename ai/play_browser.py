@@ -89,7 +89,8 @@ class ModelLoader:
                     self.weight_ver = int(payload.get("weight_ver", 0))
                     self.version_key = vkey
                     print(
-                        f"Loaded live Dueling DQN weights v{self.weight_ver} (obs_dim={obs_dim}, frame_skip={self.frame_skip}, "
+                        f"Loaded live {payload.get('mode', 'dqn')} weights v{self.weight_ver} "
+                        f"(obs_dim={obs_dim}, frame_skip={self.frame_skip}, "
                         f"updates={self.updates}, avg={self.avg_score:.2f}, champ={payload.get('champ_avg', 0):.2f})"
                     )
                     return True
@@ -211,17 +212,44 @@ INSTALL_ONLINE_ACTOR_JS = """
   function dqnForward(obs, layers) {
     let x = obs;
     for (let l = 0; l < layers.length; l++) {
-      const w = layers[l].w;
-      const b = layers[l].b;
-      const useRelu = layers[l].relu;
-      const out = new Float32Array(b.length);
-      for (let i = 0; i < b.length; i++) {
+      const layer = layers[l];
+      const w = layer.w;
+      const b = layer.b;
+      const n = b.length;
+      const out = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
         let sum = b[i];
         const row = w[i];
         for (let j = 0; j < row.length; j++) {
           sum += row[j] * x[j];
         }
-        out[i] = (useRelu && sum < 0) ? 0 : sum;
+        out[i] = sum;
+      }
+      if (layer.ln_w && layer.ln_b) {
+        let mean = 0.0;
+        for (let i = 0; i < n; i++) mean += out[i];
+        mean /= n;
+        let vr = 0.0;
+        for (let i = 0; i < n; i++) {
+          const d = out[i] - mean;
+          vr += d * d;
+        }
+        const invStd = 1.0 / Math.sqrt(vr / n + 1e-5);
+        const lnW = layer.ln_w;
+        const lnB = layer.ln_b;
+        for (let i = 0; i < n; i++) {
+          out[i] = lnW[i] * ((out[i] - mean) * invStd) + lnB[i];
+        }
+      }
+      if (layer.act === 'leaky_relu') {
+        const slope = layer.slope || 0.01;
+        for (let i = 0; i < n; i++) {
+          if (out[i] < 0) out[i] *= slope;
+        }
+      } else if (layer.relu || layer.act === 'relu') {
+        for (let i = 0; i < n; i++) {
+          if (out[i] < 0) out[i] = 0;
+        }
       }
       x = out;
     }
