@@ -11,7 +11,7 @@ from gymnasium import spaces
 # zero-lag browser inference tick synchronization.
 FRAME_SKIP = 3
 OBS_DIM = 5
-GAME_VERSION = "v4-moving0-wide260-tight104"
+GAME_VERSION = "v5-moving0-wide260-gap148"
 
 # Exact physics constants mirrored from game.go
 SCREEN_WIDTH = 400.0
@@ -28,7 +28,7 @@ FLAP_VELOCITY = -6.2
 MAX_FALL_SPEED = 10.5
 
 PIPE_WIDTH = 64.0
-PIPE_GAP = 104.0
+PIPE_GAP = 148.0
 PIPE_SPEED = 2.6
 PIPE_SPACING = 260.0
 MOVING_PIPE_SCORE_THRESHOLD = 0

@@ -21,7 +21,7 @@ const (
 	maxFallSpeed = 10.5
 
 	pipeWidth                = 64.0
-	pipeGap                  = 104.0
+	pipeGap                  = 148.0
 	pipeSpeed                = 2.6
 	pipeSpacing              = 260.0
 	movingPipeScoreThreshold = 0
