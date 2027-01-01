@@ -1,7 +1,8 @@
-"""Continuous Online Double-DQN Learner (Ape-X Lite) consuming live Chromium gameplay from Redis."""
+"""Continuous Online Dueling Double-DQN Learner (Ape-X Lite) with Live Champion Rollback Ratchet."""
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import signal
@@ -16,30 +17,42 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from flappy_env import FRAME_SKIP
+from flappy_env import FRAME_SKIP, OBS_DIM
 from redis_store import LATEST_WEIGHTS_KEY, connect_redis, get_redis_url
 
 TRANSITIONS_KEY = "flappy:rl:transitions"
+CHAMPION_STATE_KEY = "flappy:dqn:champion:state"
 
 
-class QNet(nn.Module):
-    """Exact 4 -> 128 -> 128 -> 2 MLP compatible with browser synchronous JS forward pass."""
+class DuelingQNet(nn.Module):
+    """Dueling Double-DQN network (5 -> 128 -> 128 -> V(1) + A(2)).
 
-    def __init__(self, obs_dim: int = 4, hidden: int = 128, n_actions: int = 2):
+    Because argmax_a [V(s) + A(s, a) - mean(A(s))] == argmax_a A(s, a), exporting
+    [fc1, fc2, adv_head] produces bit-for-bit identical greedy actions in the browser's
+    0.04ms synchronous JS MLP forward pass with zero extra ops.
+    """
+
+    def __init__(self, obs_dim: int = OBS_DIM, hidden: int = 128, n_actions: int = 2):
         super().__init__()
-        self.net = nn.Sequential(
+        self.obs_dim = obs_dim
+        self.trunk = nn.Sequential(
             nn.Linear(obs_dim, hidden),
             nn.ReLU(),
             nn.Linear(hidden, hidden),
             nn.ReLU(),
-            nn.Linear(hidden, n_actions),
         )
+        self.val = nn.Linear(hidden, 1)
+        self.adv = nn.Linear(hidden, n_actions)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+        z = self.trunk(x)
+        v = self.val(z)
+        a = self.adv(z)
+        return v + a - a.mean(dim=-1, keepdim=True)
 
     def export_layers(self) -> list[dict]:
-        linears = [m for m in self.net if isinstance(m, nn.Linear)]
+        """Export [fc1, fc2, adv] for synchronous browser JS argmax inference."""
+        linears = [m for m in self.trunk if isinstance(m, nn.Linear)] + [self.adv]
         return [
             {
                 "w": layer.weight.detach().cpu().float().tolist(),
@@ -49,26 +62,37 @@ class QNet(nn.Module):
             for idx, layer in enumerate(linears)
         ]
 
-    def load_layers(self, layers: list[dict]) -> bool:
-        linears = [m for m in self.net if isinstance(m, nn.Linear)]
-        if len(layers) != len(linears):
-            return False
-        with torch.no_grad():
-            for layer, spec in zip(linears, layers):
-                w = torch.tensor(spec["w"], dtype=torch.float32)
-                b = torch.tensor(spec["b"], dtype=torch.float32)
-                if w.shape != layer.weight.shape or b.shape != layer.bias.shape:
+    def export_full_state(self) -> dict:
+        """Serialize full Dueling state (trunk + val + adv) to JSON for lossless Redis resume."""
+        return {k: v.detach().cpu().float().tolist() for k, v in self.state_dict().items()}
+
+    def load_full_state(self, state_json: dict) -> bool:
+        try:
+            cur = self.state_dict()
+            if set(state_json.keys()) != set(cur.keys()):
+                return False
+            loaded = {}
+            for k, ref in cur.items():
+                t = torch.tensor(state_json[k], dtype=torch.float32)
+                if t.shape != ref.shape:
                     return False
-                layer.weight.copy_(w)
-                layer.bias.copy_(b)
-        return True
+                loaded[k] = t
+            self.load_state_dict(loaded)
+            return True
+        except Exception:
+            return False
+
+
+# Keep alias for backwards compatibility in tests/tools
+QNet = DuelingQNet
 
 
 class RingReplayBuffer:
     """Fast fixed-capacity NumPy replay buffer for online DQN."""
 
-    def __init__(self, capacity: int = 80_000, obs_dim: int = 4):
+    def __init__(self, capacity: int = 100_000, obs_dim: int = OBS_DIM):
         self.capacity = capacity
+        self.obs_dim = obs_dim
         self.obs = np.zeros((capacity, obs_dim), dtype=np.float32)
         self.next_obs = np.zeros((capacity, obs_dim), dtype=np.float32)
         self.actions = np.zeros((capacity,), dtype=np.int64)
@@ -103,29 +127,36 @@ class RingReplayBuffer:
 
 
 class OnlineLearner:
-    """Continuous Double-DQN learner trained purely on live browser transitions from Redis."""
+    """Continuous Dueling Double-DQN learner trained purely on live Chromium transitions."""
 
     def __init__(
         self,
-        capacity: int = 80_000,
+        capacity: int = 100_000,
         batch_size: int = 128,
-        lr: float = 1.5e-4,
+        lr: float = 2.5e-4,
+        weight_decay: float = 1e-4,
         gamma: float = 0.99,
-        tau: float = 0.005,
-        min_buffer: int = 1_000,
+        target_update_interval: int = 500,
+        min_buffer: int = 2_000,
         frame_skip: int = FRAME_SKIP,
+        obs_dim: int = OBS_DIM,
     ):
-        self.buffer = RingReplayBuffer(capacity=capacity)
+        self.obs_dim = obs_dim
+        self.buffer = RingReplayBuffer(capacity=capacity, obs_dim=obs_dim)
         self.batch_size = batch_size
+        self.base_lr = lr
+        self.current_lr = lr
         self.gamma = gamma
-        self.tau = tau
+        self.target_update_interval = max(1, int(target_update_interval))
         self.min_buffer = min_buffer
         self.frame_skip = frame_skip
 
-        self.q_net = QNet()
-        self.target_net = QNet()
+        self.q_net = DuelingQNet(obs_dim=obs_dim)
+        self.target_net = DuelingQNet(obs_dim=obs_dim)
         self.target_net.load_state_dict(self.q_net.state_dict())
-        self.optimizer = torch.optim.Adam(self.q_net.parameters(), lr=lr)
+        self.optimizer = torch.optim.AdamW(
+            self.q_net.parameters(), lr=lr, weight_decay=weight_decay
+        )
 
         self.current_wasm_ver: str | None = None
         self.pending_ver: str | None = None
@@ -135,32 +166,91 @@ class OnlineLearner:
         self.updates_total = 0
         self.weights_published = 0
         self.ema_loss = 0.0
+
         self.recent_scores: deque[int] = deque(maxlen=25)
+        self.greedy_scores: deque[int] = deque(maxlen=8)
         self.best_live_score = 0
+
+        # Live Champion Rollback Ratchet (pure online RL, zero simulator)
+        self.best_champion_avg = 0.0
+        self.best_champion_sd: dict | None = None
+        self.rollbacks_total = 0
+        self.greedy_eps_since_rollback = 0
+        self.champion_dirty = False
+
+    def _set_lr(self, new_lr: float) -> None:
+        self.current_lr = float(new_lr)
+        for pg in self.optimizer.param_groups:
+            pg["lr"] = self.current_lr
 
     def warm_start_from_redis(self, client) -> bool:
         try:
-            raw = client.get(LATEST_WEIGHTS_KEY)
+            raw = client.get(CHAMPION_STATE_KEY)
             if not raw:
                 return False
             payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
-            layers = payload.get("layers")
-            if layers and self.q_net.load_layers(layers):
-                self.target_net.load_state_dict(self.q_net.state_dict())
-                self.frame_skip = int(payload.get("frame_skip", self.frame_skip))
+            if int(payload.get("obs_dim", 0)) != self.obs_dim:
                 print(
-                    f"Warm-started online Double-DQN from Redis weights "
-                    f"(prev_avg={payload.get('avg_score', 0):.2f}, updates={payload.get('updates', 0)})"
+                    f"Skipping Redis champion state with obs_dim={payload.get('obs_dim')} "
+                    f"(expected {self.obs_dim}); starting fresh Dueling Double-DQN."
+                )
+                return False
+            state_json = payload.get("state")
+            if state_json and self.q_net.load_full_state(state_json):
+                self.target_net.load_state_dict(self.q_net.state_dict())
+                self.best_champion_avg = float(payload.get("champion_avg", 0.0))
+                self.best_champion_sd = copy.deepcopy(self.q_net.state_dict())
+                self.current_wasm_ver = payload.get("wasm_ver")
+                if self.best_champion_avg >= 25.0:
+                    self._set_lr(min(self.current_lr, 1.0e-4))
+                print(
+                    f"Warm-started Dueling Double-DQN from Redis champion state "
+                    f"(champ_avg={self.best_champion_avg:.2f}, lr={self.current_lr:.1e}, "
+                    f"wasm_ver={self.current_wasm_ver})"
                 )
                 return True
         except Exception as exc:
             print(f"Warm-start skipped ({exc})")
         return False
 
+    def _update_champion_ratchet(self, ep_score: int) -> None:
+        self.greedy_scores.append(ep_score)
+        self.greedy_eps_since_rollback += 1
+        if len(self.greedy_scores) < 6:
+            return
+
+        ga = sum(self.greedy_scores) / len(self.greedy_scores)
+        if ga > self.best_champion_avg:
+            self.best_champion_avg = ga
+            self.best_champion_sd = copy.deepcopy(self.q_net.state_dict())
+            self.champion_dirty = True
+            if ga >= 25.0 and self.current_lr > 1.0e-4:
+                self._set_lr(1.0e-4)
+                print(
+                    f"[online-dqn] New greedy champion avg={ga:.2f} >= 25; "
+                    f"stepping lr down to {self.current_lr:.1e} for stability"
+                )
+        elif (
+            self.best_champion_sd is not None
+            and self.best_champion_avg >= 12.0
+            and self.greedy_eps_since_rollback >= 8
+            and ga < 0.45 * self.best_champion_avg
+        ):
+            self.q_net.load_state_dict(copy.deepcopy(self.best_champion_sd))
+            self.target_net.load_state_dict(copy.deepcopy(self.best_champion_sd))
+            self._set_lr(max(5.0e-5, self.current_lr * 0.75))
+            self.greedy_scores.clear()
+            self.greedy_eps_since_rollback = 0
+            self.rollbacks_total += 1
+            print(
+                f"[online-dqn] ROLLBACK #{self.rollbacks_total}: greedy avg dipped to {ga:.2f} "
+                f"(<45% of champion {self.best_champion_avg:.2f}); restored champion & lr={self.current_lr:.1e}"
+            )
+
     def ingest_transition(self, item: dict) -> bool:
         s = item.get("s")
         ns = item.get("ns")
-        if not s or not ns or len(s) != 4 or len(ns) != 4:
+        if not s or not ns or len(s) != self.obs_dim or len(ns) != self.obs_dim:
             return False
 
         ver = str(item.get("v", "unknown"))
@@ -175,13 +265,17 @@ class OnlineLearner:
             if self.pending_ver_count >= 10:
                 print(
                     f"New game version detected ({self.current_wasm_ver} -> {ver}); "
-                    f"clearing stale replay buffer ({self.buffer.size} items) to adapt cleanly!"
+                    f"clearing stale replay buffer ({self.buffer.size} items) & champion ratchet!"
                 )
                 self.current_wasm_ver = ver
                 self.pending_ver = None
                 self.pending_ver_count = 0
                 self.buffer.clear()
                 self.recent_scores.clear()
+                self.greedy_scores.clear()
+                self.best_champion_avg = 0.0
+                self.best_champion_sd = None
+                self._set_lr(self.base_lr)
             else:
                 return False
 
@@ -194,6 +288,8 @@ class OnlineLearner:
             self.recent_scores.append(ep_score)
             if ep_score > self.best_live_score:
                 self.best_live_score = ep_score
+            if int(item.get("g", 0)) == 1:
+                self._update_champion_ratchet(ep_score)
         return True
 
     def train_step(self) -> float | None:
@@ -207,7 +303,7 @@ class OnlineLearner:
             # Double-DQN: online net picks action, target net evaluates Q-value
             next_actions = self.q_net(next_obs).argmax(dim=1, keepdim=True)
             next_q = self.target_net(next_obs).gather(1, next_actions).squeeze(1)
-            target = rewards + self.gamma * (1.0 - dones) * next_q
+            target = (rewards + self.gamma * (1.0 - dones) * next_q).clamp(-10.0, 80.0)
 
         loss = F.smooth_l1_loss(q_vals, target)
         self.optimizer.zero_grad()
@@ -215,14 +311,12 @@ class OnlineLearner:
         nn.utils.clip_grad_norm_(self.q_net.parameters(), 10.0)
         self.optimizer.step()
 
-        # Soft Polyak target update
-        with torch.no_grad():
-            for p, tp in zip(self.q_net.parameters(), self.target_net.parameters()):
-                tp.data.mul_(1.0 - self.tau).add_(self.tau * p.data)
+        self.updates_total += 1
+        if self.updates_total % self.target_update_interval == 0:
+            self.target_net.load_state_dict(self.q_net.state_dict())
 
         loss_val = float(loss.item())
-        self.ema_loss = loss_val if self.updates_total == 0 else (0.95 * self.ema_loss + 0.05 * loss_val)
-        self.updates_total += 1
+        self.ema_loss = loss_val if self.updates_total == 1 else (0.95 * self.ema_loss + 0.05 * loss_val)
         return loss_val
 
     def live_avg_score(self) -> float:
@@ -230,20 +324,45 @@ class OnlineLearner:
             return 0.0
         return sum(self.recent_scores) / len(self.recent_scores)
 
+    def greedy_avg_score(self) -> float:
+        if not self.greedy_scores:
+            return 0.0
+        return sum(self.greedy_scores) / len(self.greedy_scores)
+
+    def max_weight_abs(self) -> float:
+        return max(float(p.detach().abs().max().item()) for p in self.q_net.parameters())
+
     def publish_weights(self, client) -> None:
+        display_avg = self.greedy_avg_score() if self.greedy_scores else self.live_avg_score()
         payload = {
-            "mode": "online_dqn",
+            "mode": "online_dueling_dqn",
+            "obs_dim": self.obs_dim,
             "frame_skip": self.frame_skip,
-            "avg_score": round(self.live_avg_score(), 2),
+            "avg_score": round(display_avg, 2),
+            "champ_avg": round(self.best_champion_avg, 2),
             "max_score": self.best_live_score,
             "updates": self.updates_total,
             "transitions": self.transitions_total,
+            "rollbacks": self.rollbacks_total,
             "wasm_ver": self.current_wasm_ver or "unknown",
             "promoted_at": time.time(),
             "run_id": f"online-{self.updates_total}",
             "layers": self.q_net.export_layers(),
         }
         client.set(LATEST_WEIGHTS_KEY, json.dumps(payload))
+        if self.champion_dirty and self.best_champion_sd is not None:
+            tmp = DuelingQNet(obs_dim=self.obs_dim)
+            tmp.load_state_dict(self.best_champion_sd)
+            champ_payload = {
+                "obs_dim": self.obs_dim,
+                "frame_skip": self.frame_skip,
+                "champion_avg": round(self.best_champion_avg, 2),
+                "wasm_ver": self.current_wasm_ver or "unknown",
+                "saved_at": time.time(),
+                "state": tmp.export_full_state(),
+            }
+            client.set(CHAMPION_STATE_KEY, json.dumps(champ_payload))
+            self.champion_dirty = False
         self.weights_published += 1
 
 
@@ -263,7 +382,7 @@ def start_metrics_server(learner: OnlineLearner, port: int) -> HTTPServer:
                     "# HELP flappy_online_rl_transitions_total Total live browser transitions consumed.\n"
                     "# TYPE flappy_online_rl_transitions_total counter\n"
                     f"flappy_online_rl_transitions_total {learner.transitions_total}\n"
-                    "# HELP flappy_online_rl_updates_total Total online Double-DQN gradient updates.\n"
+                    "# HELP flappy_online_rl_updates_total Total online Dueling Double-DQN gradient updates.\n"
                     "# TYPE flappy_online_rl_updates_total counter\n"
                     f"flappy_online_rl_updates_total {learner.updates_total}\n"
                     "# HELP flappy_online_rl_buffer_size Current transitions in online replay buffer.\n"
@@ -272,12 +391,27 @@ def start_metrics_server(learner: OnlineLearner, port: int) -> HTTPServer:
                     "# HELP flappy_online_rl_loss Exponential moving average Huber loss.\n"
                     "# TYPE flappy_online_rl_loss gauge\n"
                     f"flappy_online_rl_loss {learner.ema_loss:.6f}\n"
-                    "# HELP flappy_online_rl_live_avg_score Rolling 25-episode average score from live Chromium actors.\n"
+                    "# HELP flappy_online_rl_live_avg_score Rolling 25-episode average score across all live actors.\n"
                     "# TYPE flappy_online_rl_live_avg_score gauge\n"
                     f"flappy_online_rl_live_avg_score {learner.live_avg_score():.2f}\n"
+                    "# HELP flappy_online_rl_greedy_avg_score Rolling 8-episode average score of greedy ai_dqn_bot.\n"
+                    "# TYPE flappy_online_rl_greedy_avg_score gauge\n"
+                    f"flappy_online_rl_greedy_avg_score {learner.greedy_avg_score():.2f}\n"
+                    "# HELP flappy_online_rl_champion_avg_score Best rolling greedy average snapshotted by champion ratchet.\n"
+                    "# TYPE flappy_online_rl_champion_avg_score gauge\n"
+                    f"flappy_online_rl_champion_avg_score {learner.best_champion_avg:.2f}\n"
                     "# HELP flappy_online_rl_live_max_score Best live episode score observed by online learner.\n"
                     "# TYPE flappy_online_rl_live_max_score gauge\n"
                     f"flappy_online_rl_live_max_score {learner.best_live_score}\n"
+                    "# HELP flappy_online_rl_rollbacks_total Champion ratchet rollback count.\n"
+                    "# TYPE flappy_online_rl_rollbacks_total counter\n"
+                    f"flappy_online_rl_rollbacks_total {learner.rollbacks_total}\n"
+                    "# HELP flappy_online_rl_lr Current AdamW learning rate.\n"
+                    "# TYPE flappy_online_rl_lr gauge\n"
+                    f"flappy_online_rl_lr {learner.current_lr:.8f}\n"
+                    "# HELP flappy_online_rl_max_weight_abs Maximum absolute weight in Q-network.\n"
+                    "# TYPE flappy_online_rl_max_weight_abs gauge\n"
+                    f"flappy_online_rl_max_weight_abs {learner.max_weight_abs():.4f}\n"
                     "# HELP flappy_online_rl_weights_published_total Live weight broadcasts to Redis.\n"
                     "# TYPE flappy_online_rl_weights_published_total counter\n"
                     f"flappy_online_rl_weights_published_total {learner.weights_published}\n"
@@ -298,14 +432,17 @@ def start_metrics_server(learner: OnlineLearner, port: int) -> HTTPServer:
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
+    torch.set_num_threads(1)
 
     redis_url = get_redis_url()
     metrics_port = int(os.environ.get("METRICS_PORT", "8090"))
-    capacity = int(os.environ.get("REPLAY_CAPACITY", "80000"))
-    min_buffer = int(os.environ.get("MIN_BUFFER", "1000"))
+    capacity = int(os.environ.get("REPLAY_CAPACITY", "100000"))
+    min_buffer = int(os.environ.get("MIN_BUFFER", "2000"))
     batch_size = int(os.environ.get("BATCH_SIZE", "128"))
-    lr = float(os.environ.get("LEARNING_RATE", "0.00015"))
-    utd_ratio = float(os.environ.get("UTD_RATIO", "1.0"))
+    lr = float(os.environ.get("LEARNING_RATE", "0.00025"))
+    utd_ratio = float(os.environ.get("UTD_RATIO", "0.33"))
+    frame_skip = int(os.environ.get("FRAME_SKIP", str(FRAME_SKIP)))
+    target_update = int(os.environ.get("TARGET_UPDATE_INTERVAL", "500"))
     publish_every = float(os.environ.get("PUBLISH_SECONDS", "20.0"))
 
     learner = OnlineLearner(
@@ -313,14 +450,17 @@ def main() -> None:
         batch_size=batch_size,
         lr=lr,
         min_buffer=min_buffer,
+        frame_skip=frame_skip,
+        target_update_interval=target_update,
     )
     start_metrics_server(learner, metrics_port)
 
     client = connect_redis(redis_url)
     learner.warm_start_from_redis(client)
     print(
-        f"Online Double-DQN learner running (metrics=:{metrics_port}, min_buffer={min_buffer}, "
-        f"capacity={capacity}, lr={lr}, utd={utd_ratio}, publish_every={publish_every}s)"
+        f"Online Dueling Double-DQN learner running (metrics=:{metrics_port}, obs_dim={learner.obs_dim}, "
+        f"frame_skip={frame_skip}, min_buffer={min_buffer}, capacity={capacity}, lr={lr}, "
+        f"utd={utd_ratio}, target_update={target_update}, publish_every={publish_every}s)"
     )
 
     running = True
@@ -338,7 +478,6 @@ def main() -> None:
 
     while running:
         try:
-            # Drain up to 256 live transitions per loop from Redis list
             raw_items = client.lpop(TRANSITIONS_KEY, 256)
             ingested = 0
             if raw_items:
@@ -365,7 +504,9 @@ def main() -> None:
                     f"[online-dqn] Published live weights #{learner.weights_published}: "
                     f"updates={learner.updates_total}, transitions={learner.transitions_total}, "
                     f"buf={learner.buffer.size}, loss={learner.ema_loss:.4f}, "
-                    f"live_avg={learner.live_avg_score():.2f}, best={learner.best_live_score}"
+                    f"greedy_avg={learner.greedy_avg_score():.2f}, champ={learner.best_champion_avg:.2f}, "
+                    f"best={learner.best_live_score}, rb={learner.rollbacks_total}, "
+                    f"lr={learner.current_lr:.1e}, wmax={learner.max_weight_abs():.2f}"
                 )
                 last_publish = now
                 updates_since_publish = 0
@@ -375,8 +516,9 @@ def main() -> None:
                 print(
                     f"[online-dqn] status: transitions={learner.transitions_total}, "
                     f"buf={learner.buffer.size}/{capacity}, updates={learner.updates_total}, "
-                    f"loss={learner.ema_loss:.4f}, live_avg={learner.live_avg_score():.2f}, "
-                    f"best={learner.best_live_score}, ver={learner.current_wasm_ver}"
+                    f"loss={learner.ema_loss:.4f}, greedy_avg={learner.greedy_avg_score():.2f}, "
+                    f"champ={learner.best_champion_avg:.2f}, best={learner.best_live_score}, "
+                    f"rb={learner.rollbacks_total}, ver={learner.current_wasm_ver}"
                 )
 
             if ingested == 0:
@@ -389,7 +531,7 @@ def main() -> None:
             except Exception:
                 pass
 
-    print("Online Double-DQN learner stopped cleanly.")
+    print("Online Dueling Double-DQN learner stopped cleanly.")
 
 
 if __name__ == "__main__":

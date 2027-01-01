@@ -9,8 +9,9 @@ from gymnasium import spaces
 # Shared decision cadence: 1 RL action every 4 game ticks (15 Hz at 60 FPS).
 # Keeps optimal flap rate ~11-15% (avoiding 60 Hz ceiling glue) and matches
 # zero-lag browser inference tick synchronization.
-FRAME_SKIP = 4
-GAME_VERSION = "v2-tight-moving50"
+FRAME_SKIP = 3
+OBS_DIM = 5
+GAME_VERSION = "v3-tight104-snappy-moving50"
 
 # Exact physics constants mirrored from game.go
 SCREEN_WIDTH = 400.0
@@ -23,7 +24,7 @@ BIRD_RADIUS = 15.0
 HIT_R = BIRD_RADIUS - 2.5  # 12.5
 
 GRAVITY = 0.42
-FLAP_VELOCITY = -7.6
+FLAP_VELOCITY = -6.2
 MAX_FALL_SPEED = 10.5
 
 PIPE_WIDTH = 64.0
@@ -45,13 +46,13 @@ def _circle_intersects_rect(
     return dx * dx + dy * dy < r * r
 
 
-def compute_shaped_reward(obs: tuple[float, float, float, float], pipes_passed: int, hit_ceiling: bool, done: bool) -> float:
+def compute_shaped_reward(obs: tuple[float, ...], pipes_passed: int, hit_ceiling: bool, done: bool) -> float:
     if done:
         return -5.0
     gap_align = 1.0 - min(1.0, abs(obs[3]) * 3.0)
-    reward = 0.10 + 0.15 * gap_align
+    reward = 0.08 + 0.12 * gap_align
     if hit_ceiling:
-        reward -= 0.20
+        reward -= 0.15
     if pipes_passed > 0:
         reward += 5.0 * float(pipes_passed)
     return reward
@@ -66,7 +67,7 @@ class FlappyFastEnv(gym.Env):
         super().__init__()
         self.frame_skip = max(1, int(frame_skip))
         self.observation_space = spaces.Box(
-            low=-5.0, high=5.0, shape=(4,), dtype=np.float32
+            low=-5.0, high=5.0, shape=(OBS_DIM,), dtype=np.float32
         )
         self.action_space = spaces.Discrete(2)
         self._rng = random.Random()
@@ -86,19 +87,22 @@ class FlappyFastEnv(gym.Env):
             vel_y = -speed if self._rng.randint(0, 1) == 0 else speed
         self.pipes.append([x, gap_y, False, vel_y])
 
-    def _obs_tuple(self) -> tuple[float, float, float, float]:
+    def _obs_tuple(self) -> tuple[float, float, float, float, float]:
         dx = 1.0
         dy = 0.0
+        pipe_vel_y = 0.0
         for p in self.pipes:
             if p[0] + PIPE_WIDTH >= BIRD_X - BIRD_RADIUS:
                 dx = (p[0] + PIPE_WIDTH - BIRD_X) / SCREEN_WIDTH
                 dy = (p[1] - self.bird_y) / PLAYABLE_H
+                pipe_vel_y = p[3] / 2.0
                 break
         return (
             self.bird_y / PLAYABLE_H,
             self.bird_vel / MAX_FALL_SPEED,
             dx,
             dy,
+            pipe_vel_y,
         )
 
     def _check_collision(self) -> bool:
@@ -211,7 +215,7 @@ class FlappyGymEnv(gym.Env):
             bufsize=1,
         )
         self.observation_space = spaces.Box(
-            low=-5.0, high=5.0, shape=(4,), dtype=np.float32
+            low=-5.0, high=5.0, shape=(OBS_DIM,), dtype=np.float32
         )
         self.action_space = spaces.Discrete(2)
 

@@ -77,7 +77,7 @@ func publishState(g *Game) {
 	global := js.Global()
 	obs := g.Observation()
 	global.Set("flappyState", map[string]any{
-		"obs":   []any{obs[0], obs[1], obs[2], obs[3]},
+		"obs":   []any{obs[0], obs[1], obs[2], obs[3], obs[4]},
 		"state": int(g.state),
 		"score": g.score,
 		"tick":  g.tick,
@@ -118,7 +118,7 @@ func consumeBotFlap(g *Game) bool {
 	if fn.Type() == js.TypeFunction {
 		obs := g.Observation()
 		res := fn.Invoke(
-			[]any{obs[0], obs[1], obs[2], obs[3]},
+			[]any{obs[0], obs[1], obs[2], obs[3], obs[4]},
 			int(g.state),
 			g.score,
 			g.tick,

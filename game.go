@@ -17,7 +17,7 @@ const (
 	birdRadius = 15.0
 
 	gravity      = 0.42
-	flapVelocity = -7.6
+	flapVelocity = -6.2
 	maxFallSpeed = 10.5
 
 	pipeWidth                = 64.0
@@ -324,22 +324,25 @@ func (g *Game) Layout(outsideWidth, outsideHeight int) (int, int) {
 	return screenWidth, screenHeight
 }
 
-// Observation returns normalized [birdY, birdVel, dx, dy] for RL agents.
-func (g *Game) Observation() [4]float64 {
+// Observation returns normalized [birdY, birdVel, dx, dy, pipeVelY] for RL agents.
+func (g *Game) Observation() [5]float64 {
 	playableH := float64(screenHeight - groundHeight)
 	dx := 1.0
 	dy := 0.0
+	pipeVelY := 0.0
 	for _, p := range g.pipes {
 		if p.x+pipeWidth >= birdX-birdRadius {
 			dx = (p.x + pipeWidth - birdX) / float64(screenWidth)
 			dy = (p.gapY - g.birdY) / playableH
+			pipeVelY = p.velY / 2.0
 			break
 		}
 	}
-	return [4]float64{
+	return [5]float64{
 		g.birdY / playableH,
 		g.birdVel / maxFallSpeed,
 		dx,
 		dy,
+		pipeVelY,
 	}
 }

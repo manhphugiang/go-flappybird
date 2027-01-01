@@ -43,11 +43,14 @@ type dqnWeights struct {
 	Layers     []mlpLayer `json:"layers"`
 }
 
-func (m *dqnWeights) decide(obs [4]float64) bool {
+func (m *dqnWeights) decide(obs [5]float64) bool {
 	if m == nil || len(m.Layers) == 0 {
 		return obs[3] < -0.02
 	}
-	x := []float64{obs[0], obs[1], obs[2], obs[3]}
+	x := []float64{obs[0], obs[1], obs[2], obs[3], obs[4]}
+	if len(m.Layers[0].W) == 0 || len(m.Layers[0].W[0]) != len(x) {
+		return obs[3] < -0.02
+	}
 	for _, layer := range m.Layers {
 		out := make([]float64, len(layer.B))
 		for i, b := range layer.B {
@@ -111,7 +114,7 @@ func loadWeights(ctx context.Context, rdb *redis.Client) (*dqnWeights, error) {
 		return nil, err
 	}
 	if w.FrameSkip < 1 {
-		w.FrameSkip = 4
+		w.FrameSkip = 3
 	}
 	return &w, nil
 }

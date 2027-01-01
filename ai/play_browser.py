@@ -7,7 +7,7 @@ import urllib.request
 import torch
 from playwright.sync_api import sync_playwright
 from stable_baselines3 import DQN, PPO
-from flappy_env import FRAME_SKIP
+from flappy_env import FRAME_SKIP, OBS_DIM
 from redis_store import (
     LATEST_WEIGHTS_KEY,
     connect_redis,
@@ -46,14 +46,15 @@ def export_mlp_weights(model, algo: str) -> list[dict] | None:
 class ModelLoader:
     """Hot-reloads the live DQN weights directly from Redis (no PVC required)."""
 
-    def __init__(self, redis_url: str):
+    def __init__(self, redis_url: str, default_frame_skip: int = FRAME_SKIP):
         self.redis_url = redis_url
         self.tmpdir = tempfile.mkdtemp(prefix="flappy_player_")
         self.redis_cache_path = os.path.join(self.tmpdir, "champion.zip")
         self.weights = None
-        self.frame_skip = FRAME_SKIP
+        self.frame_skip = default_frame_skip
         self.avg_score = 0.0
         self.max_score = 0
+        self.updates = 0
         self.version_key = None
         self.client = None
 
@@ -73,16 +74,21 @@ class ModelLoader:
             raw_weights = client.get(LATEST_WEIGHTS_KEY)
             if raw_weights:
                 payload = json.loads(raw_weights.decode("utf-8") if isinstance(raw_weights, bytes) else str(raw_weights))
+                layers = payload.get("layers")
+                obs_dim = int(payload.get("obs_dim", len(layers[0]["w"][0]) if layers else 0))
+                if obs_dim != OBS_DIM:
+                    return False
                 vkey = ("weights", payload.get("promoted_at"), payload.get("run_id"), payload.get("updates"))
-                if vkey != self.version_key and payload.get("layers"):
-                    self.weights = payload["layers"]
-                    self.frame_skip = int(payload.get("frame_skip", FRAME_SKIP))
+                if vkey != self.version_key and layers:
+                    self.weights = layers
+                    self.frame_skip = int(payload.get("frame_skip", self.frame_skip))
                     self.avg_score = float(payload.get("avg_score", 0.0))
                     self.max_score = int(payload.get("max_score", 0))
+                    self.updates = int(payload.get("updates", 0))
                     self.version_key = vkey
                     print(
-                        f"Loaded live DQN weights (layers={len(self.weights)}, frame_skip={self.frame_skip}, "
-                        f"updates={payload.get('updates', 0)}, avg={self.avg_score:.2f})"
+                        f"Loaded live Dueling DQN weights (obs_dim={obs_dim}, frame_skip={self.frame_skip}, "
+                        f"updates={self.updates}, avg={self.avg_score:.2f}, champ={payload.get('champ_avg', 0):.2f})"
                     )
                     return True
                 return False
@@ -95,9 +101,9 @@ class ModelLoader:
                     if pulled:
                         model, algo = _load_any_model(self.redis_cache_path)
                         weights = export_mlp_weights(model, algo)
-                        if weights:
+                        if weights and len(weights[0]["w"][0]) == OBS_DIM:
                             self.weights = weights
-                            self.frame_skip = int(meta.get("frame_skip", FRAME_SKIP)) if meta else FRAME_SKIP
+                            self.frame_skip = int(meta.get("frame_skip", self.frame_skip)) if meta else self.frame_skip
                             self.avg_score = float(meta.get("avg_score", 0.0)) if meta else 0.0
                             self.max_score = int(meta.get("max_score", 0)) if meta else 0
                             self.version_key = vkey
@@ -126,10 +132,13 @@ def fetch_wasm_version(target_url: str) -> str | None:
 INSTALL_ONLINE_ACTOR_JS = """
 (cfg) => {
   window.__botModel = null;
-  window.__botFrameSkip = cfg.frameSkip || 4;
+  window.__botFrameSkip = cfg.frameSkip || 3;
   window.__botAvgScore = 0;
+  window.__botModelUpdates = 0;
   window.__botEpsilon = Number(cfg.epsilon || 0);
   window.__botAdaptiveEps = Boolean(cfg.adaptiveEps);
+  window.__botFlapExploreProb = Number(cfg.flapExploreProb || 0.16);
+  window.__botIsGreedy = (window.__botEpsilon <= 0 && !window.__botAdaptiveEps) ? 1 : 0;
   window.__botWasmVer = cfg.wasmVer || "unknown";
   window.__botActorId = cfg.actorId || "actor";
   window.__botStreamLive = Boolean(cfg.streamLive);
@@ -145,17 +154,18 @@ INSTALL_ONLINE_ACTOR_JS = """
   let hitCeilingInWindow = false;
   let pendingExp = [];
 
-  window.setFlappyBotModel = (layers, frameSkip, avgScore) => {
+  window.setFlappyBotModel = (layers, frameSkip, avgScore, updates) => {
     window.__botModel = layers;
-    window.__botFrameSkip = Math.max(1, frameSkip || 4);
+    window.__botFrameSkip = Math.max(1, frameSkip || 3);
     window.__botAvgScore = avgScore || 0;
+    window.__botModelUpdates = updates || 0;
   };
 
   function computeOnlineReward(nextObs, scoreDelta, hitCeiling, done) {
     if (done) return -5.0;
     const gapAlign = 1.0 - Math.min(1.0, Math.abs(nextObs[3]) * 3.0);
-    let r = 0.10 + 0.15 * gapAlign;
-    if (hitCeiling) r -= 0.20;
+    let r = 0.08 + 0.12 * gapAlign;
+    if (hitCeiling) r -= 0.15;
     if (scoreDelta > 0) r += 5.0 * scoreDelta;
     return Math.round(r * 10000) / 10000;
   }
@@ -168,6 +178,7 @@ INSTALL_ONLINE_ACTOR_JS = """
       ns: nextObs,
       d: done ? 1 : 0,
       sc: epScore,
+      g: window.__botIsGreedy,
       v: window.__botWasmVer,
       id: window.__botActorId,
     });
@@ -210,17 +221,16 @@ INSTALL_ONLINE_ACTOR_JS = """
 
   function effectiveEpsilon() {
     let eps = window.__botEpsilon;
-    if (window.__botAdaptiveEps && window.__botRecentScores.length >= 3) {
-      const avg = window.__botRecentScores.reduce((a, b) => a + b, 0) / window.__botRecentScores.length;
-      if (avg < 10) eps = Math.max(eps, 0.08);
-      else if (avg < 30) eps = Math.max(eps, 0.03);
+    // Before the online learner has trained its first ~100 steps, let explorers seed diverse data
+    if (!window.__botIsGreedy && window.__botModelUpdates < 100) {
+      eps = Math.max(eps, 0.35);
     }
     return eps;
   }
 
   // Called synchronously inside Go WASM Game.Update() BEFORE g.Step() -> 0ms lag!
   window.flappyBotDecide = (obs, state, score, tick) => {
-    const curObs = [obs[0], obs[1], obs[2], obs[3]];
+    const curObs = [obs[0], obs[1], obs[2], obs[3], obs.length >= 5 ? obs[4] : 0.0];
 
     if (state === 0) {
       prevObs = null;
@@ -266,13 +276,21 @@ INSTALL_ONLINE_ACTOR_JS = """
 
     const eps = effectiveEpsilon();
     let doFlap = false;
+    const modelCompatible = (
+      window.__botModel &&
+      window.__botModel.length > 0 &&
+      window.__botModel[0].w &&
+      window.__botModel[0].w[0] &&
+      window.__botModel[0].w[0].length === curObs.length
+    );
+
     if (eps > 0 && Math.random() < eps) {
-      // Biased random exploration (~20% flap matches hover rate and avoids ceiling-gluing)
-      doFlap = Math.random() < 0.22;
-    } else if (window.__botModel && window.__botModel.length > 0) {
+      // Biased random exploration scaled for frame_skip=3 (~16% flap matches natural hover rate)
+      doFlap = Math.random() < window.__botFlapExploreProb;
+    } else if (modelCompatible) {
       doFlap = dqnForward(curObs, window.__botModel);
     } else {
-      doFlap = curObs[3] < -0.02;
+      doFlap = curObs[3] < -0.04;
     }
 
     prevObs = curObs;
@@ -310,15 +328,18 @@ def boot_game_session(page, target_url: str, username: str, loader: ModelLoader,
     page.evaluate(INSTALL_ONLINE_ACTOR_JS, actor_cfg)
     if loader.weights:
         page.evaluate(
-            "([w, fs, avg]) => window.setFlappyBotModel(w, fs, avg)",
-            [loader.weights, loader.frame_skip, loader.avg_score],
+            "([w, fs, avg, upd]) => window.setFlappyBotModel(w, fs, avg, upd)",
+            [loader.weights, loader.frame_skip, loader.avg_score, loader.updates],
         )
-    page.fill("#username-input", username)
-    page.click("#login-box button[type='submit']")
+    # On /flappy.wasm hot-reload, localStorage may already have flappy_user saved so login overlay is hidden.
+    if page.locator("#login-overlay").is_visible():
+        page.fill("#username-input", username)
+        page.click("#login-box button[type='submit']")
     page.wait_for_function("() => window.flappyState !== undefined", timeout=60000)
     print(
         f"Chromium actor '{actor_cfg['actorId']}' logged in as {username} "
-        f"(eps={actor_cfg['epsilon']}, adaptive={actor_cfg['adaptiveEps']}, stream={actor_cfg['streamLive']})"
+        f"(eps={actor_cfg['epsilon']}, fs={actor_cfg['frameSkip']}, "
+        f"flap_p={actor_cfg['flapExploreProb']}, stream={actor_cfg['streamLive']})"
     )
 
 
@@ -330,24 +351,27 @@ def main():
     username = os.environ.get("BOT_USERNAME", "ai_dqn_bot")
     actor_id = os.environ.get("ACTOR_ID", os.environ.get("HOSTNAME", username))
     epsilon = float(os.environ.get("EPSILON", "0.0"))
-    adaptive_eps = os.environ.get("ADAPTIVE_EPSILON", "true").lower() in ("1", "true", "yes")
+    adaptive_eps = os.environ.get("ADAPTIVE_EPSILON", "false").lower() in ("1", "true", "yes")
+    frame_skip = int(os.environ.get("FRAME_SKIP", str(FRAME_SKIP)))
+    flap_explore_prob = float(os.environ.get("FLAP_EXPLORE_PROB", "0.16"))
     stream_live = os.environ.get("ENABLE_STREAM", "true").lower() in ("1", "true", "yes")
     redis_url = get_redis_url()
 
-    loader = ModelLoader(redis_url)
+    loader = ModelLoader(redis_url, default_frame_skip=frame_skip)
     loader.refresh()
     wasm_ver = fetch_wasm_version(target_url) or "unknown"
     actor_cfg = {
         "frameSkip": loader.frame_skip,
         "epsilon": epsilon,
         "adaptiveEps": adaptive_eps,
+        "flapExploreProb": flap_explore_prob,
         "wasmVer": wasm_ver,
         "actorId": actor_id,
         "streamLive": stream_live,
     }
     print(
         f"Starting Online RL Chromium actor -> {target_url} as {username} "
-        f"(weights_loaded={loader.weights is not None}, eps={epsilon}, wasm_ver={wasm_ver})"
+        f"(weights_loaded={loader.weights is not None}, eps={epsilon}, fs={frame_skip}, wasm_ver={wasm_ver})"
     )
 
     with sync_playwright() as p:
@@ -375,8 +399,8 @@ def main():
                 last_model_check = now
                 if loader.refresh() and loader.weights:
                     page.evaluate(
-                        "([w, fs, avg]) => window.setFlappyBotModel(w, fs, avg)",
-                        [loader.weights, loader.frame_skip, loader.avg_score],
+                        "([w, fs, avg, upd]) => window.setFlappyBotModel(w, fs, avg, upd)",
+                        [loader.weights, loader.frame_skip, loader.avg_score, loader.updates],
                     )
                     print("Hot-pushed live online-learner DQN weights into Chromium!")
 

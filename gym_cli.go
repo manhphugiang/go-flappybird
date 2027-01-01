@@ -19,7 +19,7 @@ type gymCmd struct {
 }
 
 type gymResp struct {
-	Obs    [4]float64 `json:"obs"`
+	Obs    [5]float64 `json:"obs"`
 	Reward float64    `json:"reward"`
 	Done   bool       `json:"done"`
 	Score  int        `json:"score"`
@@ -79,9 +79,9 @@ func main() {
 			// Shape reward toward staying aligned with the next pipe gap (obs[3] = dy)
 			// and away from ceiling pinning, with a strong bonus per passed pipe.
 			gapAlign := 1.0 - math.Min(1.0, math.Abs(obs[3])*3.0)
-			reward = 0.10 + 0.15*gapAlign
+			reward = 0.08 + 0.12*gapAlign
 			if hitCeiling {
-				reward -= 0.20
+				reward -= 0.15
 			}
 			if g.score > prevScore {
 				reward += 5.0 * float64(g.score-prevScore)
