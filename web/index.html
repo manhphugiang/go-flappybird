@@ -2,10 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
   <title>Flappy Bird - Live Cluster Edition</title>
   <style>
-    * { box-sizing: border-box; }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body {
       margin: 0;
       padding: 0;
@@ -15,6 +15,9 @@
       color: #f1f5f9;
       font-family: system-ui, -apple-system, sans-serif;
       overflow: hidden;
+      touch-action: manipulation;
+      -webkit-user-select: none;
+      user-select: none;
     }
     /* Position Ebitengine's auto-created canvas on the left */
     body > canvas {
@@ -24,6 +27,7 @@
       width: calc(100vw - 340px) !important;
       height: 100vh !important;
       object-fit: contain;
+      touch-action: none;
     }
     #sidebar {
       position: fixed;
@@ -96,7 +100,7 @@
       border: 1px solid #334155;
       border-radius: 14px;
       padding: 28px;
-      width: 340px;
+      width: min(340px, calc(100vw - 32px));
       text-align: center;
     }
     #login-box h1 { margin: 0 0 8px 0; font-size: 1.5rem; }
@@ -140,6 +144,75 @@
     }
     .score { font-weight: 700; color: #fbbf24; }
     .dim { color: #94a3b8; font-size: 0.8rem; }
+    #mobile-bar { display: none; }
+
+    @media (max-width: 768px) {
+      body > canvas {
+        width: 100vw !important;
+        height: calc(100dvh - 52px - env(safe-area-inset-bottom)) !important;
+      }
+      #loading {
+        left: 50%;
+        font-size: 1rem;
+        white-space: nowrap;
+      }
+      #spectate-banner {
+        left: 50%;
+        bottom: calc(64px + env(safe-area-inset-bottom));
+        max-width: calc(100vw - 24px);
+        white-space: nowrap;
+        font-size: 0.75rem;
+      }
+      #sidebar {
+        top: auto;
+        bottom: calc(52px + env(safe-area-inset-bottom));
+        left: 0;
+        right: 0;
+        width: 100%;
+        height: 62dvh;
+        border-left: none;
+        border-top: 1px solid #323956;
+        border-radius: 16px 16px 0 0;
+        transform: translateY(calc(100% + 60px));
+        transition: transform 0.22s ease;
+        z-index: 25;
+      }
+      #sidebar.open {
+        transform: translateY(0);
+      }
+      #mobile-bar {
+        display: flex;
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: calc(52px + env(safe-area-inset-bottom));
+        padding: 0 12px env(safe-area-inset-bottom) 12px;
+        background: #1b1f30;
+        border-top: 1px solid #2d334d;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        z-index: 30;
+      }
+      #mobile-bar .m-player {
+        font-size: 0.85rem;
+        font-weight: 700;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 110px;
+      }
+      #mobile-bar .m-actions {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+      }
+      #mobile-bar button {
+        font-size: 0.78rem;
+        padding: 6px 10px;
+      }
+    }
   </style>
 </head>
 <body>
@@ -188,6 +261,14 @@
     </div>
   </aside>
 
+  <div id="mobile-bar">
+    <span class="m-player" id="mobile-player-name">-</span>
+    <div class="m-actions">
+      <button id="mobile-spectate-btn">Watch AI</button>
+      <button id="mobile-drawer-btn" class="secondary">Scores ▲</button>
+    </div>
+  </div>
+
   <script src="wasm_exec.js"></script>
   <script>
     const overlay = document.getElementById("login-overlay");
@@ -201,6 +282,10 @@
     const histEl = document.getElementById("history-list");
     const spectateBtn = document.getElementById("spectate-btn");
     const spectateBanner = document.getElementById("spectate-banner");
+    const sidebarEl = document.getElementById("sidebar");
+    const mobilePlayerEl = document.getElementById("mobile-player-name");
+    const mobileSpectateBtn = document.getElementById("mobile-spectate-btn");
+    const mobileDrawerBtn = document.getElementById("mobile-drawer-btn");
 
     // True 60 FPS spectating rendered by the EXACT SAME Ebitengine WASM renderer (render.go)!
     let spectating = false;
@@ -209,13 +294,14 @@
     let fpsTimer = null;
     let lastAvg = 0;
 
-    spectateBtn.addEventListener("click", () => {
+    function toggleSpectate() {
       spectating = !spectating;
       if (spectating) {
         window.flappySpectateMode = true;
         spectateBanner.style.display = "block";
         spectateBanner.textContent = "SPECTATING ai_dqn_bot LIVE · CONNECTING...";
         spectateBtn.textContent = "Back to My Game";
+        if (mobileSpectateBtn) mobileSpectateBtn.textContent = "My Game";
         rxCount = 0;
         liveES = new EventSource("/api/ai-live");
         liveES.addEventListener("frame", (e) => {
@@ -239,8 +325,18 @@
         if (fpsTimer) { clearInterval(fpsTimer); fpsTimer = null; }
         spectateBanner.style.display = "none";
         spectateBtn.textContent = "Watch ai_dqn_bot Live (60 FPS)";
+        if (mobileSpectateBtn) mobileSpectateBtn.textContent = "Watch AI";
       }
-    });
+    }
+
+    spectateBtn.addEventListener("click", toggleSpectate);
+    if (mobileSpectateBtn) mobileSpectateBtn.addEventListener("click", toggleSpectate);
+    if (mobileDrawerBtn) {
+      mobileDrawerBtn.addEventListener("click", () => {
+        const open = sidebarEl.classList.toggle("open");
+        mobileDrawerBtn.textContent = open ? "Close ▼" : "Scores ▲";
+      });
+    }
 
     let wasmStarted = false;
 
@@ -265,6 +361,7 @@
       if (!clean) return;
       localStorage.setItem("flappy_user", clean);
       playerNameEl.textContent = clean;
+      if (mobilePlayerEl) mobilePlayerEl.textContent = clean;
       overlay.style.display = "none";
       await fetch("/api/login", {
         method: "POST",
