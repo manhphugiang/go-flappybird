@@ -7,7 +7,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN GOOS=js GOARCH=wasm go build -o /out/static/flappy.wasm . && \
+RUN GOOS=js GOARCH=wasm go build -ldflags="-s -w" -trimpath -o /out/static/flappy.wasm . && \
+    gzip -9 -k /out/static/flappy.wasm && \
     cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" /out/static/ && \
     cp web/index.html /out/static/ && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /out/flappy-server ./server && \

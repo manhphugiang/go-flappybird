@@ -577,6 +577,16 @@ func main() {
 			if wasmETag != "" {
 				w.Header().Set("ETag", wasmETag)
 			}
+			if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+				gzPath := filepath.Join(staticDir, "flappy.wasm.gz")
+				if _, err := os.Stat(gzPath); err == nil {
+					w.Header().Set("Content-Type", "application/wasm")
+					w.Header().Set("Content-Encoding", "gzip")
+					w.Header().Set("Vary", "Accept-Encoding")
+					http.ServeFile(w, r, gzPath)
+					return
+				}
+			}
 		default:
 			reqOther.Add(1)
 		}
